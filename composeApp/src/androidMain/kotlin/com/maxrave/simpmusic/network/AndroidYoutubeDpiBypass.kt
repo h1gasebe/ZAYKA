@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import io.github.oviron.libbyedpi.ByeDpi
 import io.github.oviron.libbyedpi.ByeDpiConfig
+import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -55,12 +56,14 @@ class AndroidYoutubeDpiBypass(context: Context) {
                     )
                 }
                 proxySelector.enabled = true
+                Logger.i(TAG, "ByeDPI is RUNNING on $LOOPBACK:$PORT; YouTube-family traffic is routed through local SOCKS5")
                 Log.i(TAG, "YouTube DPI bypass is running on $LOOPBACK:$PORT")
             } catch (cancelled: CancellationException) {
                 proxySelector.enabled = false
                 throw cancelled
             } catch (error: Exception) {
                 proxySelector.enabled = false
+                Logger.e(TAG, "ByeDPI START FAILED: ${error.stackTraceToString()}")
                 Log.e(TAG, "Could not start the local ByeDPI proxy; YouTube requests will use the normal route", error)
             }
         } else {
@@ -82,10 +85,14 @@ class AndroidYoutubeDpiBypass(context: Context) {
             if (!enabled || !YOUTUBE_HOSTS.any { host == it || host.endsWith(".$it") }) {
                 return fallback?.select(uri) ?: listOf(Proxy.NO_PROXY)
             }
+            if (reportedHosts.add(host)) {
+                Logger.i(TAG, "ProxySelector chose local SOCKS5 for YouTube host $host")
+            }
             return listOf(LOCAL_SOCKS, Proxy.NO_PROXY)
         }
 
         override fun connectFailed(uri: URI, socketAddress: SocketAddress, exception: java.io.IOException) {
+            Logger.w(TAG, "Proxy connection failed for ${uri.host} via $socketAddress: ${exception.message}")
             fallback?.connectFailed(uri, socketAddress, exception)
         }
     }
@@ -105,6 +112,7 @@ class AndroidYoutubeDpiBypass(context: Context) {
             "youtu.be",
         )
         val selectorInstallLock = Any()
+        val reportedHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
         @Volatile
         var installed = false
