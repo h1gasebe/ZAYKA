@@ -23,33 +23,28 @@ val isFullBuild: Boolean =
 val byedpiVersion = "0.1.2"
 val byedpiSha256 = "904b1bdb05ad555f3901264c4555c9a024997e2112cfd66eb95ae0a2a2ad4ee7"
 val byedpiAar = layout.buildDirectory.file("libs/libbyedpi-android-v$byedpiVersion.aar")
-val downloadByedpi = tasks.register("downloadByedpiAndroid") {
-    val target = byedpiAar.get().asFile
+val downloadByedpi = tasks.register<Exec>("downloadByedpiAndroid") {
+    val target = byedpiAar.get().asFile.absolutePath
+    val url = "https://github.com/oviron/libbyedpi-android/releases/download/v$byedpiVersion/libbyedpi-android-v$byedpiVersion.aar"
     inputs.property("byedpiVersion", byedpiVersion)
     inputs.property("byedpiSha256", byedpiSha256)
-    outputs.file(byedpiAar)
-    outputs.upToDateWhen { target.isFile && sha256(target) == byedpiSha256 }
-    doLast {
-        if (!target.isFile || sha256(target) != byedpiSha256) {
-            target.parentFile.mkdirs()
-            val temporary = File(target.parentFile, "${target.name}.part")
-            temporary.delete()
-            try {
-                val url = URI("https://github.com/oviron/libbyedpi-android/releases/download/v$byedpiVersion/libbyedpi-android-v$byedpiVersion.aar").toURL()
-                url.openConnection().apply {
-                    connectTimeout = 20_000
-                    readTimeout = 60_000
-                }.getInputStream().use { input ->
-                    temporary.outputStream().use { output -> input.copyTo(output) }
-                }
-                check(sha256(temporary) == byedpiSha256) { "ByeDPI AAR SHA-256 mismatch" }
-                check(temporary.renameTo(target)) { "Could not install downloaded ByeDPI AAR" }
-            } finally {
-                temporary.delete()
-            }
-        }
-        check(sha256(target) == byedpiSha256) { "ByeDPI AAR SHA-256 mismatch" }
-    }
+    // Exec is configuration-cache compatible. It runs each build, but only downloads when the
+    // cached artifact is missing or its pinned digest no longer matches.
+    commandLine(
+        "bash",
+        "-c",
+        """
+        set -euo pipefail
+        mkdir -p '${File(target).parent}'
+        if [[ ! -f '$target' ]] || ! printf '%s  %s\n' '$byedpiSha256' '$target' | sha256sum --check --status; then
+            temporary='${target}.part'
+            rm -f "${'$'}temporary"
+            curl --fail --location --retry 3 --retry-all-errors '$url' -o "${'$'}temporary"
+            printf '%s  %s\n' '$byedpiSha256' "${'$'}temporary" | sha256sum --check --status
+            mv "${'$'}temporary" '$target'
+        fi
+        """.trimIndent(),
+    )
 }
 
 plugins {
