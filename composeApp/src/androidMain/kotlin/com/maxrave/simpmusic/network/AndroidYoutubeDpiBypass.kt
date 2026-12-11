@@ -50,6 +50,9 @@ class AndroidYoutubeDpiBypass(context: Context) {
                             listOf(
                                 "-i", LOOPBACK,
                                 "-p", PORT.toString(),
+                                // Force IPv4 for the upstream connection: emulators and some
+                                // providers have an unusable IPv6 route that otherwise times out.
+                                "--no-ipv6",
                                 // --auto only defines when the following strategy group is used;
                                 // include actual packet obfuscation strategies (upstream example).
                                 "--disorder", "1",
