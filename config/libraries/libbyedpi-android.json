@@ -1,0 +1,21 @@
+{
+  "uniqueId": "io.github.oviron:libbyedpi-android",
+  "developers": [
+    { "name": "oviron" }
+  ],
+  "artifactVersion": "0.1.2",
+  "description": "Android binding for the embedded ByeDPI SOCKS proxy. Binary pinned by SHA-256 in composeApp/build.gradle.kts.",
+  "scm": {
+    "connection": "scm:git:https://github.com/oviron/libbyedpi-android.git",
+    "url": "https://github.com/oviron/libbyedpi-android/tree/v0.1.2"
+  },
+  "name": "libbyedpi-android",
+  "website": "https://github.com/oviron/libbyedpi-android",
+  "licenses": [
+    "MIT-LIBBYEDPI",
+    "MIT-BYEDPI"
+  ],
+  "organization": {
+    "name": "oviron"
+  }
+}
