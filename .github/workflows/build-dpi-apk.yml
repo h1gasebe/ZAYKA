@@ -33,9 +33,15 @@ jobs:
           ./gradlew :androidApp:assembleDebug --no-daemon --console=plain --stacktrace > "$RUNNER_TEMP/gradle-build.log" 2>&1
           result=$?
           if [[ $result -ne 0 ]]; then
-            grep -E '^(e: |w: |FAILURE:|Execution failed|Could not |What went wrong:|\* What went wrong:|\* Try:|BUILD FAILED|Caused by:|.*Unresolved reference.*|.*No matching variant.*|.*Could not resolve.*|.*Could not find.*|.*Compilation error.*)' "$RUNNER_TEMP/gradle-build.log" | tail -n 30 | while IFS= read -r line; do
+            grep -Ei '^(e: |FAILURE:|Execution failed|Could not |What went wrong:|\* What went wrong:|\* Try:|BUILD FAILED)|Unresolved reference|No matching variant|error:|cannot find symbol|Caused by:' "$RUNNER_TEMP/gradle-build.log" | tail -n 30 | tee "$RUNNER_TEMP/gradle-errors.txt" | while IFS= read -r line; do
               printf '::error::%s\n' "${line//'%'/'%25'}"
             done
+            {
+              echo '## Gradle error excerpt'
+              echo '```text'
+              cat "$RUNNER_TEMP/gradle-errors.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
             tail -n 60 "$RUNNER_TEMP/gradle-build.log"
           fi
           exit "$result"
