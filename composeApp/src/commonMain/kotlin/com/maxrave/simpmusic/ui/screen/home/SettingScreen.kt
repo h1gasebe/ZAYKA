@@ -467,6 +467,8 @@ import simpmusic.composeapp.generated.resources.proxy_port_message
 import simpmusic.composeapp.generated.resources.proxy_type
 import simpmusic.composeapp.generated.resources.proxy_username
 import simpmusic.composeapp.generated.resources.proxy_username_message
+import simpmusic.composeapp.generated.resources.youtube_dpi_bypass
+import simpmusic.composeapp.generated.resources.youtube_dpi_bypass_description
 import simpmusic.composeapp.generated.resources.quality
 import simpmusic.composeapp.generated.resources.radio_audio_only
 import simpmusic.composeapp.generated.resources.radio_audio_only_description
