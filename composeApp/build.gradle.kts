@@ -39,7 +39,9 @@ val downloadByedpi = tasks.register("downloadByedpiAndroid") {
                 url.openConnection().apply {
                     connectTimeout = 20_000
                     readTimeout = 60_000
-                }.getInputStream().use { input -> temporary.outputStream().use(input::copyTo) }
+                }.getInputStream().use { input ->
+                    temporary.outputStream().use { output -> input.copyTo(output) }
+                }
                 check(sha256(temporary) == byedpiSha256) { "ByeDPI AAR SHA-256 mismatch" }
                 check(temporary.renameTo(target)) { "Could not install downloaded ByeDPI AAR" }
             } finally {
