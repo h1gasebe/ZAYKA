@@ -50,7 +50,11 @@ class AndroidYoutubeDpiBypass(context: Context) {
                             listOf(
                                 "-i", LOOPBACK,
                                 "-p", PORT.toString(),
+                                // --auto only defines when the following strategy group is used;
+                                // include actual packet obfuscation strategies (upstream example).
+                                "--disorder", "1",
                                 "--auto=torst",
+                                "--tlsrec", "1+s",
                             ),
                         ),
                     )
