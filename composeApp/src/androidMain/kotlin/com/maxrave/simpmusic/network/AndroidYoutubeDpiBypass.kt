@@ -102,7 +102,7 @@ class AndroidYoutubeDpiBypass(context: Context) {
     // The isolated Android test build can compare a second local engine on HTTPS
     // media requests only. No intents, remote endpoints or persistent settings.
     private fun readDebugTrial(): Trial? {
-        if (appContext.packageName != "com.maxrave.simpmusic.dev.nettest4" ||
+        if (appContext.packageName != "com.maxrave.simpmusic.dev.nettest5" ||
             (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0
         ) return null
         val file = java.io.File(appContext.cacheDir, "media-transport-trial")

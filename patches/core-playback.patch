@@ -1,5 +1,118 @@
+diff --git a/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt b/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
+index c9dd5e7..2d0c9f5 100644
+--- a/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
++++ b/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
+@@ -121,6 +121,22 @@ import kotlin.math.pow
+ 
+ private val TAG = "Media3ServiceHandlerImpl"
+ 
++/** Only the launch decision is retained, never the incoming URL. */
++class PlaybackLaunch private constructor(val opensTrack: Boolean) {
++    companion object {
++        fun from(uri: android.net.Uri?): PlaybackLaunch {
++            if (uri == null || uri.scheme != "https") return PlaybackLaunch(false)
++            val id = when (uri.host?.lowercase()) {
++                "youtu.be" -> uri.pathSegments.singleOrNull()
++                "youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com" ->
++                    if (uri.path == "/watch") uri.getQueryParameter("v") else null
++                else -> null
++            }
++            return PlaybackLaunch(id != null && id.matches(Regex("[A-Za-z0-9_-]{11}")))
++        }
++    }
++}
++
+ internal class MediaServiceHandlerImpl(
+     private val dataStoreManager: DataStoreManager,
+     private val songRepository: SongRepository,
+@@ -2538,6 +2554,12 @@ internal class MediaServiceHandlerImpl(
+     }
+ 
+     override fun mayBeRestoreQueue() {
++        // A cold-start track link already owns the first selection. Restoring the previous
++        // queue would open its stream, then immediately cancel it. A headset/Android Auto
++        // request still calls restoreQueueAndPlay directly.
++        if (getKoin().getOrNull<PlaybackLaunch>()?.opensTrack == true && !playRequestedDuringRestore) {
++            return
++        }
+         coroutineScope.launch { restoreSavedQueue(playWhenReady = false) }
+     }
+ 
+@@ -2635,12 +2657,18 @@ internal class MediaServiceHandlerImpl(
+                 } else {
+                     savedTracks.toCollection(arrayListOf())
+                 }
++            val savedName = dataStoreManager.playlistFromSaved.first()
++            // The lookups above suspend. A manual selection wins if it has already loaded.
++            if (player.mediaItemCount > 0) {
++                if (playWhenReady || playRequestedDuringRestore) requestPlayWhenReady()
++                return@withLock true
++            }
+             setQueueData(
+                 QueueData.Data(
+                     listTracks = listTracks,
+                     firstPlayedTrack = currentPlayingTrack,
+                     playlistId = LOCAL_PLAYLIST_ID_SAVED_QUEUE,
+-                    playlistName = dataStoreManager.playlistFromSaved.first(),
++                    playlistName = savedName,
+                     playlistType = PlaylistType.PLAYLIST,
+                     continuation = null,
+                 ),
+@@ -2656,7 +2684,7 @@ internal class MediaServiceHandlerImpl(
+             // playing (or start the moment it is primed below), and the queue load can take
+             // seconds. load() moves this item to [index] with moveMediaItem, which keeps both the
+             // item and its position, so nothing has to seek again afterwards.
+-            player.seekTo(0, savedPosition)
++            if (savedPosition > 0) player.seekTo(0, savedPosition)
+             // From here the track is in the player, so [restoreQueueAndPlay] can start it itself
+             // rather than waiting for the load below. Publishing that first and then re-reading
+             // the request is what closes the window between the two: a request that arrived
+@@ -2667,9 +2695,12 @@ internal class MediaServiceHandlerImpl(
+             loadPlaylistOrAlbum(index = index)
+             loadJob?.join()
+             resetCrossfade()
+-            // Only a paused restore still needs this. While playing, the position set above has
+-            // moved on during the load, and seeking back to savedPosition would rewind it.
+-            if (!(playWhenReady || playRequestedDuringRestore)) player.seekTo(index, savedPosition)
++            // Moving the current item preserves its position. An indexed seek here creates
++            // another ExoPlayer and can even replace a new track selected during the join.
++            if (player.currentMediaItem?.mediaId != currentPlayingTrack.videoId) return@withLock true
++            if (savedPosition > 0 && !playWhenReady && !playRequestedDuringRestore && !player.playWhenReady) {
++                player.seekTo(savedPosition)
++            }
+             // Announce the restored position once. Nothing plays after a restore
+             // (playWhenReady = false above), and startProgressUpdate only runs while
+             // isPlaying — so no state is ever published and the UI sits at 0:00 on a
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt
+index b379e1a..c1a7ae9 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt
+@@ -140,7 +140,14 @@ internal class DataStoreManagerImpl(
+ 
+     override val quality: Flow<String> =
+         settingsDataStore.data.map { preferences ->
+-            preferences[QUALITY] ?: COMMON_QUALITY.items[0].toString()
++            // The opt-in Android route returned audio for Opus 251 where the 250 rendition
++            // stalled. Change only the unset playback default. Explicit choices, including
++            // Low, and the download setting always win.
++            preferences[QUALITY] ?: if (preferences[ANDROID_YOUTUBE_ROUTE] == TRUE) {
++                COMMON_QUALITY.items[1].toString()
++            } else {
++                COMMON_QUALITY.items[0].toString()
++            }
+         }
+ 
+     override suspend fun setQuality(quality: String) {
+@@ -1946,6 +1953,7 @@ internal class DataStoreManagerImpl(
+         val MOOD_ARTWORK_CACHE = stringPreferencesKey("mood_artwork_cache")
+         val TASTE_PROFILE = stringPreferencesKey("ai_taste_profile")
+         val QUALITY = stringPreferencesKey("quality")
++        val ANDROID_YOUTUBE_ROUTE = stringPreferencesKey("youtube_dpi_bypass_enabled")
+         val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
+         val VIDEO_DOWNLOAD_QUALITY = stringPreferencesKey("video_download_quality")
+         val NORMALIZE_VOLUME = stringPreferencesKey("normalize_volume")
 diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
-index 047ee72..4e04d8f 100644
+index 047ee72..b6cf2b2 100644
 --- a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
 +++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
 @@ -21,6 +21,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube
@@ -19,7 +132,18 @@ index 047ee72..4e04d8f 100644
  
      override suspend fun getFormatFlow(videoId: String) = localDataSource.getNewFormatAsFlow(videoId)
  
-@@ -175,11 +176,9 @@ internal class StreamRepositoryImpl(
+@@ -56,6 +57,10 @@ internal class StreamRepositoryImpl(
+                         val response = triple.second
+                         localDataSource.updateNewFormat(
+                             oldFormat.copy(
++                                // This refresh only resolves playback tracking. Old signed
++                                // URLs must never inherit the lifetime of the new response.
++                                audioUrl = null,
++                                videoUrl = null,
+                                 expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
+                                 playbackTrackingVideostatsPlaybackUrl =
+                                     response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
+@@ -175,11 +180,9 @@ internal class StreamRepositoryImpl(
                          formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
                      val audioFormat =
                          if (audioMimeType == null) {
@@ -34,7 +158,7 @@ index 047ee72..4e04d8f 100644
                          } else {
                              // The decodable list rarely holds the chosen itag (Opus 251/774 are not AAC), and its
                              // first entry is the lowest rate (139, ~48 kbps). Without an exact match, take the best.
-@@ -197,8 +196,12 @@ internal class StreamRepositoryImpl(
+@@ -197,8 +200,12 @@ internal class StreamRepositoryImpl(
                          format = compatibleAudio.maxByOrNull { it.bitrate ?: 0 }
                          if (format == null) { emit(null); return@onSuccess }
                      }
@@ -49,7 +173,7 @@ index 047ee72..4e04d8f 100644
                      }
                      if (muxed) {
                          format = formatList
-@@ -333,8 +336,8 @@ internal class StreamRepositoryImpl(
+@@ -333,8 +340,8 @@ internal class StreamRepositoryImpl(
                          )
                      }
                  }.onFailure {
@@ -60,7 +184,7 @@ index 047ee72..4e04d8f 100644
                      emit(null)
                  }
          }.flowOn(Dispatchers.IO)
-@@ -417,8 +420,9 @@ internal class StreamRepositoryImpl(
+@@ -417,8 +424,9 @@ internal class StreamRepositoryImpl(
                  .onSuccess {
                      emit(Resource.Success(it.toTrack()))
                  }.onFailure {
@@ -72,7 +196,7 @@ index 047ee72..4e04d8f 100644
                  }
          }.flowOn(Dispatchers.IO)
  
-@@ -434,4 +438,4 @@ internal class StreamRepositoryImpl(
+@@ -434,4 +442,4 @@ internal class StreamRepositoryImpl(
              }
          }
      }
@@ -80,10 +204,18 @@ index 047ee72..4e04d8f 100644
 \ No newline at end of file
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-index 6cace1d..8725af4 100644
+index 6cace1d..3fc557f 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-@@ -74,18 +74,20 @@ import com.maxrave.media3.service.download.DownloadUtils
+@@ -48,6 +48,7 @@ import com.maxrave.common.Config.MAIN_PLAYER
+ import com.maxrave.common.Config.PLAYER_CACHE
+ import com.maxrave.common.Config.SERVICE_SCOPE
+ import com.maxrave.common.MERGING_DATA_TYPE
++import com.maxrave.common.QUALITY
+ import com.maxrave.domain.data.player.LiveStreamRegistry
+ import com.maxrave.domain.extension.now
+ import com.maxrave.domain.manager.DataStoreManager
+@@ -74,18 +75,20 @@ import com.maxrave.media3.service.download.DownloadUtils
  import com.maxrave.media3.service.mediasourcefactory.LiveStreamAwareLoadErrorHandlingPolicy
  import com.maxrave.media3.service.mediasourcefactory.LiveStreamDetectedException
  import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
@@ -106,7 +238,7 @@ index 6cace1d..8725af4 100644
  import org.koin.android.ext.koin.androidApplication
  import org.koin.android.ext.koin.androidContext
  import org.koin.core.context.loadKoinModules
-@@ -94,7 +96,7 @@ import org.koin.dsl.module
+@@ -94,7 +97,7 @@ import org.koin.dsl.module
  import org.simpmusic.cast.initCast
  import org.simpmusic.cast.wrapWithCastPlayer
  import java.net.Proxy
@@ -115,7 +247,7 @@ index 6cace1d..8725af4 100644
  
  /**
   * Required repository first initialization
-@@ -266,133 +268,48 @@ private fun provideResolvingDataSourceFactory(
+@@ -266,133 +269,57 @@ private fun provideResolvingDataSourceFactory(
      streamRepository: StreamRepository,
      coroutineScope: CoroutineScope,
  ): DataSource.Factory {
@@ -211,7 +343,16 @@ index 6cace1d..8725af4 100644
 +            runBlocking(Dispatchers.IO) {
 +                withTimeoutOrNull(PlaybackNetworkPolicy.RESOLVE_MS) {
 +                    val format = streamRepository.getNewFormat(mediaId).lastOrNull()
-+                    val cached = format?.takeIf { it.expiredTime > now() }?.let {
++                    val cached = format?.takeIf { it.expiredTime > now() }?.takeUnless {
++                        !isVideo && dataSpec.position == 0L &&
++                            PlaybackNetworkPolicy.reselectAudio(
++                                it.itag,
++                                QUALITY.itagOf(dataStoreManager.quality.first()),
++                                dataSpec.position,
++                                playerCache.getCachedSpans(mediaId).isNotEmpty() ||
++                                    downloadCache.getCachedSpans(mediaId).isNotEmpty(),
++                            )
++                    }?.let {
 +                        if (isVideo) it.videoUrl else it.audioUrl
                      }
 -                }
@@ -277,7 +418,7 @@ index 6cace1d..8725af4 100644
      }
  }
  
-@@ -546,7 +463,7 @@ private fun provideCacheDataSource(
+@@ -546,7 +473,7 @@ private fun provideCacheDataSource(
          ).setCacheWriteDataSinkFactory(null)
          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
  
@@ -286,7 +427,7 @@ index 6cace1d..8725af4 100644
  @UnstableApi
  private fun provideHttpDataSourceFactory(
      context: Context,
-@@ -557,16 +474,15 @@ private fun provideHttpDataSourceFactory(
+@@ -557,16 +484,15 @@ private fun provideHttpDataSourceFactory(
          OkHttpDataSource.Factory(
              OkHttpClient
                  .Builder()
@@ -312,7 +453,7 @@ index 6cace1d..8725af4 100644
          ),
      )
  
-@@ -648,4 +564,4 @@ fun setServiceActivitySession(
+@@ -648,4 +574,4 @@ fun setServiceActivitySession(
      musicService: IBinder?,
  ) {
      (musicService as? SimpleMediaService.MusicBinder)?.setActivitySession(context, cls)
@@ -663,10 +804,10 @@ index f1d7fbb..6d61201 100644
  /**
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
 new file mode 100644
-index 0000000..d8c0da0
+index 0000000..bfb8a0e
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,53 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import java.io.IOException
@@ -693,6 +834,12 @@ index 0000000..d8c0da0
 +
 +    fun needsNewUrl(status: Int?): Boolean = status == 403 || status == 410
 +
++    // Keep an existing representation for the entire file. Mixing compressed samples
++    // from two formats under the same media cache key corrupts a partially cached stream.
++    fun reselectAudio(stored: Int, requested: Int, position: Long, hasBytes: Boolean): Boolean =
++        position == 0L && !hasBytes && stored != requested &&
++            (stored == 250 || stored == 251) && (requested == 250 || requested == 251)
++
 +    // A real rejected URL is refreshed by the player. Never retry that URL at the loader too.
 +    // null delegates non-network failures (including cache and parser errors) to Media3.
 +    fun retryDelay(
@@ -716,10 +863,10 @@ index 0000000..d8c0da0
 +}
 diff --git a/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
 new file mode 100644
-index 0000000..5e3646e
+index 0000000..4b0bb7f
 --- /dev/null
 +++ b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,72 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import org.junit.Assert.assertEquals
@@ -768,6 +915,16 @@ index 0000000..5e3646e
 +        assertEquals(32L, policy.chunkSize(32, 4096))
 +        assertEquals(4096L, policy.chunkSize(-1, 4096))
 +        assertEquals(4096L, policy.chunkSize(8192, 4096))
++    }
++
++    @Test fun allowQualityChangeOnlyBeforeAnyBytesAreCached() {
++        assertTrue(policy.reselectAudio(250, 251, 0, false))
++        assertTrue(policy.reselectAudio(251, 250, 0, false))
++        assertFalse(policy.reselectAudio(250, 251, 0, true))
++        assertFalse(policy.reselectAudio(250, 251, 1024, false))
++        assertFalse(policy.reselectAudio(251, 251, 0, false))
++        assertFalse(policy.reselectAudio(140, 251, 0, false))
++        assertFalse(policy.reselectAudio(251, 774, 0, false))
 +    }
 +
 +    @Test fun separateHandshakeBudgetForMediaOnly() {

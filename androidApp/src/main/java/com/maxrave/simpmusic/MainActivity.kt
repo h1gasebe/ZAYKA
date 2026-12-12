@@ -31,6 +31,7 @@ import com.maxrave.common.SELECTED_LANGUAGE
 import com.maxrave.common.STATUS_DONE
 import com.maxrave.common.SUPPORTED_LANGUAGE
 import com.maxrave.common.SUPPORTED_LOCATION
+import com.maxrave.data.mediaservice.PlaybackLaunch
 import com.maxrave.domain.data.model.intent.GenericIntent
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
@@ -115,7 +116,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        Logger.d("MainActivity", "onNewIntent: $intent")
+        Logger.d("MainActivity", "Received new activity intent")
         viewModel.setIntent(
             GenericIntent(
                 action = intent.action,
@@ -128,9 +129,11 @@ class MainActivity : AppCompatActivity() {
     @ExperimentalFoundationApi
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val launch = PlaybackLaunch.from(intent?.data)
         loadKoinModules(
             module {
                 single<AppCompatActivity> { this@MainActivity }
+                single<PlaybackLaunch> { launch }
             },
         )
         // viewModelModule is loaded once, by the Application. Reloading it here built a new
