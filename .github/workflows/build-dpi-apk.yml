@@ -63,7 +63,40 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: simpmusic-network-v2-arm64
+          name: simpmusic-network-v3-arm64
           path: androidApp/build/outputs/apk/debug/*arm64-v8a*.apk
           if-no-files-found: error
           retention-days: 14
+
+  portability:
+    if: contains(github.event.head_commit.message, '[check-android]')
+    name: Android ARM64 compile probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions: {}
+    steps:
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - name: Cross-compile SpoofDPI without running the binary
+        continue-on-error: true
+        run: |
+          git init -q spoof
+          cd spoof
+          git fetch --depth 1 https://github.com/xvzc/spoofdpi.git 8da0bce337f421b096a4e1392a9c16c9b667b6e3
+          git checkout --detach FETCH_HEAD
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -o "$RUNNER_TEMP/spoofdpi" ./cmd/spoofdpi
+          file "$RUNNER_TEMP/spoofdpi"
+          go version -m "$RUNNER_TEMP/spoofdpi" | head -2
+      - name: Check DPITunnel C++ translation units against the Android sysroot
+        if: always()
+        continue-on-error: true
+        run: |
+          git init -q tunnel
+          cd tunnel
+          git fetch --depth 1 https://github.com/nomoresat/DPITunnel-cli.git 624389417f31c98b98875c2f8f32057da9497b9b
+          git checkout --detach FETCH_HEAD
+          cxx="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          "$cxx" --version
+          "$cxx" -std=c++14 -fsyntax-only -Iinclude -IRawSocket/include -Icpp-httplib/include -Idnslib/include -Ilibnl/include dpitunnel-cli.cpp desync.cpp ssl.cpp

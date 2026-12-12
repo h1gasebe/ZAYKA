@@ -8,9 +8,11 @@ import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ProxySelector
+import java.net.ServerSocket
 import java.net.SocketAddress
 import java.net.URI
 
@@ -23,6 +25,7 @@ class AndroidYoutubeDpiBypass(context: Context) {
     private val mutex = Mutex()
 
     private val proxySelector = YouTubeProxySelector(ProxySelector.getDefault())
+    private var port = 0
 
     fun installProxySelector() {
         synchronized(selectorInstallLock) {
@@ -45,37 +48,39 @@ class AndroidYoutubeDpiBypass(context: Context) {
                     if (current !is ByeDpi.State.Idle && current !is ByeDpi.State.Failed) {
                         ByeDpi.stop()
                     }
+                    // Coexist with other installations. Publish the endpoint only after JNI binds.
+                    port = ServerSocket(0, 1, InetAddress.getByName(LOOPBACK)).use { it.localPort }
                     ByeDpi.start(
                         ByeDpiConfig(
                             listOf(
                                 "-i", LOOPBACK,
-                                "-p", PORT.toString(),
+                                "-p", port.toString(),
                                 // Force IPv4 for the upstream connection: emulators and some
                                 // providers have an unusable IPv6 route that otherwise times out.
                                 "--no-ipv6",
-                                // --auto only defines when the following strategy group is used;
-                                // include actual packet obfuscation strategies (upstream example).
-                                "--disorder", "1",
-                                "--auto=torst",
-                                "--tlsrec", "1+s",
+                                // The media clients use TCP. Apply the tested incremental split
+                                // on the first attempt instead of waiting for a reset.
+                                "--no-udp", "-d1", "-s1+s", "-s3+s", "-s6+s",
+                                "-s9+s", "-s12+s", "-s15+s", "-s20+s", "-s30+s",
                             ),
                         ),
                     )
                 }
-                proxySelector.enabled = true
-                Logger.i(TAG, "ByeDPI is RUNNING on $LOOPBACK:$PORT; YouTube-family traffic is routed through local SOCKS5")
-                Log.i(TAG, "YouTube DPI bypass is running on $LOOPBACK:$PORT")
+                check(port > 0 && ByeDpi.state.value is ByeDpi.State.Running)
+                proxySelector.endpoint = Proxy(Proxy.Type.SOCKS, InetSocketAddress(LOOPBACK, port))
+                Logger.i(TAG, "ByeDPI is RUNNING on loopback for YouTube traffic")
+                Log.i(TAG, "YouTube DPI bypass is running on loopback")
             } catch (cancelled: CancellationException) {
-                proxySelector.enabled = false
+                proxySelector.endpoint = null
                 throw cancelled
             } catch (error: Exception) {
-                proxySelector.enabled = false
+                proxySelector.endpoint = null
                 Logger.e(TAG, "ByeDPI START FAILED: ${error.stackTraceToString()}")
                 Log.e(TAG, "Could not start the local ByeDPI proxy; YouTube requests will use the normal route", error)
             }
         } else {
             // Stop routing through the proxy before shutting down its listener.
-            proxySelector.enabled = false
+            proxySelector.endpoint = null
             if (ByeDpi.isLoaded() && ByeDpi.state.value !is ByeDpi.State.Idle) {
                 try {
                     ByeDpi.stop()
@@ -90,17 +95,19 @@ class AndroidYoutubeDpiBypass(context: Context) {
 
     private class YouTubeProxySelector(private val fallback: ProxySelector?) : ProxySelector() {
         @Volatile
-        var enabled: Boolean = false
+        var endpoint: Proxy? = null
 
         override fun select(uri: URI): List<Proxy> {
             val host = uri.host?.lowercase() ?: return fallback?.select(uri) ?: listOf(Proxy.NO_PROXY)
-            if (!enabled || ByeDpi.state.value !is ByeDpi.State.Running || !YOUTUBE_HOSTS.any { host == it || host.endsWith(".$it") }) {
+            val local = endpoint
+            if (local == null || ByeDpi.state.value !is ByeDpi.State.Running || !YOUTUBE_HOSTS.any { host == it || host.endsWith(".$it") }) {
                 return fallback?.select(uri) ?: listOf(Proxy.NO_PROXY)
             }
             if (reportedRoute.compareAndSet(false, true)) {
                 Logger.i(TAG, "Selected local SOCKS5 for media traffic")
             }
-            return listOf(LOCAL_SOCKS, Proxy.NO_PROXY)
+            // A second direct route re-enters the same stalled handshake after a proxy failure.
+            return listOf(local)
         }
 
         override fun connectFailed(uri: URI, socketAddress: SocketAddress, exception: java.io.IOException) {
@@ -112,8 +119,6 @@ class AndroidYoutubeDpiBypass(context: Context) {
     private companion object {
         const val TAG = "YouTubeDpiBypass"
         const val LOOPBACK = "127.0.0.1"
-        const val PORT = 10808
-        val LOCAL_SOCKS = Proxy(Proxy.Type.SOCKS, InetSocketAddress(LOOPBACK, PORT))
         val YOUTUBE_HOSTS = setOf(
             "youtube.com",
             "youtube-nocookie.com",
