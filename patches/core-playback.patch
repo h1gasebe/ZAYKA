@@ -1,5 +1,5 @@
 diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
-index 047ee72..d187f9a 100644
+index 047ee72..4e04d8f 100644
 --- a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
 +++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
 @@ -21,6 +21,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube
@@ -60,7 +60,19 @@ index 047ee72..d187f9a 100644
                      emit(null)
                  }
          }.flowOn(Dispatchers.IO)
-@@ -434,4 +437,4 @@ internal class StreamRepositoryImpl(
+@@ -417,8 +420,9 @@ internal class StreamRepositoryImpl(
+                 .onSuccess {
+                     emit(Resource.Success(it.toTrack()))
+                 }.onFailure {
+-                    Logger.e("getFullMetadata", "Error: ${it.message}")
+-                    emit(Resource.Error(it.message ?: "Unknown error"))
++                    if (it is CancellationException) throw it
++                    Logger.e("getFullMetadata", "Error: ${it::class.simpleName}")
++                    emit(Resource.Error(it::class.simpleName ?: "Unknown error"))
+                 }
+         }.flowOn(Dispatchers.IO)
+ 
+@@ -434,4 +438,4 @@ internal class StreamRepositoryImpl(
              }
          }
      }
@@ -942,7 +954,7 @@ index aedf10b..b0ec993 100644
 \ No newline at end of file
 +}
 diff --git a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt
-index 9c640bf..ed6dbe7 100644
+index 9c640bf..34fed2d 100644
 --- a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt
 +++ b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt
 @@ -8,6 +8,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
@@ -953,6 +965,15 @@ index 9c640bf..ed6dbe7 100644
  import com.maxrave.kotlinytmusicscraper.extractor.orderByAudioTrack
  import com.maxrave.kotlinytmusicscraper.models.AccountInfo
  import com.maxrave.kotlinytmusicscraper.models.AlbumItem
+@@ -1172,7 +1173,7 @@ class YouTube {
+                             super.onText(text)
+                             if (text.contains("var ytInitialPlayerResponse")) {
+                                 val temp = text.replace("var ytInitialPlayerResponse = ", "").dropLast(1)
+-                                Logger.d("Scrape", "Temp $temp")
++                                // The initial player response contains signed media URLs.
+                                 response = temp.trimIndent()
+                             }
+                         }
 @@ -1545,17 +1546,10 @@ class YouTube {
                      ?.let { addAll(it) }
              },

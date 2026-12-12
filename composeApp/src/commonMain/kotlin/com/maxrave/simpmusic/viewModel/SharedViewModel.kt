@@ -90,6 +90,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -123,6 +124,7 @@ import simpmusic.composeapp.generated.resources.added_to_queue
 import simpmusic.composeapp.generated.resources.added_to_youtube_liked
 import simpmusic.composeapp.generated.resources.disliked
 import simpmusic.composeapp.generated.resources.error
+import simpmusic.composeapp.generated.resources.home_offline_title
 import simpmusic.composeapp.generated.resources.discord_login_failed
 import simpmusic.composeapp.generated.resources.lastfm_login_failed
 import simpmusic.composeapp.generated.resources.login_success
@@ -1204,47 +1206,35 @@ class SharedViewModel(
         }
     }
 
-    fun loadSharedMediaItem(videoId: String) {
-        viewModelScope.launch {
-            val localSong = songRepository.getSongById(videoId).firstOrNull()
-            if (localSong != null) {
-                val track = localSong.toTrack()
-                mediaPlayerHandler.setQueueData(
-                    QueueData.Data(
-                        listTracks = arrayListOf(track),
-                        firstPlayedTrack = track,
-                        playlistId = "RDAMVM$videoId",
-                        playlistName = getString(Res.string.shared),
-                        playlistType = PlaylistType.RADIO,
-                        continuation = null,
-                    ),
-                )
-                loadMediaItemFromTrack(track, SONG_CLICK)
-            } else {
-                streamRepository.getFullMetadata(videoId).collectLatest { response ->
-                    val track = response.data
-                    when (response) {
-                        is Resource.Success if (track != null) -> {
-                            mediaPlayerHandler.setQueueData(
-                                QueueData.Data(
-                                    listTracks = arrayListOf(track),
-                                    firstPlayedTrack = track,
-                                    playlistId = "RDAMVM$videoId",
-                                    playlistName = getString(Res.string.shared),
-                                    playlistType = PlaylistType.RADIO,
-                                    continuation = null,
-                                ),
-                            )
-                            loadMediaItemFromTrack(track, SONG_CLICK)
-                        }
+    private val mediaSelection = MediaSelection()
 
-                        else -> {
-                            log("Load shared media item error: ${response.message}", LogLevel.WARN)
-                            makeToast("${getString(Res.string.error)}: ${response.message}")
-                        }
-                    }
+    fun loadSharedMediaItem(videoId: String) {
+        mediaSelection.replace(viewModelScope) {
+            val track = songRepository.getSongById(videoId).firstOrNull()?.toTrack() ?: run {
+                val response = streamRepository.getFullMetadata(videoId).firstOrNull()
+                ensureActive()
+                val metadata = response?.data
+                if (response !is Resource.Success || metadata == null) {
+                    val reason = response?.message ?: "Missing metadata"
+                    log("Load shared media item error: $reason", LogLevel.WARN)
+                    val title = if ("Timeout" in reason || "UnknownHost" in reason) Res.string.home_offline_title else Res.string.error
+                    makeToast("${getString(title)} ($reason)")
+                    return@replace
                 }
+                metadata
             }
+            ensureActive()
+            mediaPlayerHandler.setQueueData(
+                QueueData.Data(
+                    listTracks = arrayListOf(track),
+                    firstPlayedTrack = track,
+                    playlistId = "RDAMVM$videoId",
+                    playlistName = getString(Res.string.shared),
+                    playlistType = PlaylistType.RADIO,
+                    continuation = null,
+                ),
+            )
+            playRequestedTrack(track, SONG_CLICK, null)
         }
     }
 
@@ -1253,60 +1243,62 @@ class SharedViewModel(
         type: String,
         index: Int? = null,
     ) {
-        viewModelScope.launch {
-            mediaPlayerHandler.clearMediaItems()
-            songRepository.insertSong(track.toSongEntity()).lastOrNull()?.let {
-                println("insertSong: $it")
-                songRepository
-                    .getSongById(track.videoId)
-                    .collect { songEntity ->
-                        if (songEntity != null) {
-                            Logger.w("Check like", "loadMediaItemFromTrack ${songEntity.liked}")
-                            _liked.value = songEntity.liked
-                        }
+        mediaSelection.replace(viewModelScope) { playRequestedTrack(track, type, index) }
+    }
+
+    private suspend fun playRequestedTrack(track: Track, type: String, index: Int?) {
+        mediaPlayerHandler.clearMediaItems()
+        songRepository.insertSong(track.toSongEntity()).lastOrNull()?.let {
+            println("insertSong: $it")
+            songRepository
+                .getSongById(track.videoId)
+                .collect { songEntity ->
+                    if (songEntity != null) {
+                        Logger.w("Check like", "loadMediaItemFromTrack ${songEntity.liked}")
+                        _liked.value = songEntity.liked
                     }
-            }
-            track.durationSeconds?.let {
-                songRepository.updateDurationSeconds(
-                    it,
-                    track.videoId,
-                )
-            }
-            withContext(Dispatchers.Main) {
-                mediaPlayerHandler.addMediaItem(track.toGenericMediaItem(), playWhenReady = type != RECOVER_TRACK_QUEUE)
-            }
-
-            when (type) {
-                SONG_CLICK -> {
-                    mediaPlayerHandler.getRelated(track.videoId)
                 }
+        }
+        track.durationSeconds?.let {
+            songRepository.updateDurationSeconds(
+                it,
+                track.videoId,
+            )
+        }
+        withContext(Dispatchers.Main) {
+            mediaPlayerHandler.addMediaItem(track.toGenericMediaItem(), playWhenReady = type != RECOVER_TRACK_QUEUE)
+        }
 
-                VIDEO_CLICK -> {
-                    mediaPlayerHandler.getRelated(track.videoId)
-                }
+        when (type) {
+            SONG_CLICK -> {
+                mediaPlayerHandler.getRelated(track.videoId)
+            }
 
-                SHARE -> {
-                    mediaPlayerHandler.getRelated(track.videoId)
-                }
+            VIDEO_CLICK -> {
+                mediaPlayerHandler.getRelated(track.videoId)
+            }
 
-                PLAYLIST_CLICK -> {
-                    if (index == null) {
+            SHARE -> {
+                mediaPlayerHandler.getRelated(track.videoId)
+            }
+
+            PLAYLIST_CLICK -> {
+                if (index == null) {
 //                                        fetchSourceFromQueue(downloaded = downloaded ?: 0)
-                        loadPlaylistOrAlbum(index = 0)
-                    } else {
+                    loadPlaylistOrAlbum(index = 0)
+                } else {
 //                                        fetchSourceFromQueue(index!!, downloaded = downloaded ?: 0)
-                        loadPlaylistOrAlbum(index = index)
-                    }
+                    loadPlaylistOrAlbum(index = index)
                 }
+            }
 
-                ALBUM_CLICK -> {
-                    if (index == null) {
+            ALBUM_CLICK -> {
+                if (index == null) {
 //                                        fetchSourceFromQueue(downloaded = downloaded ?: 0)
-                        loadPlaylistOrAlbum(index = 0)
-                    } else {
+                    loadPlaylistOrAlbum(index = 0)
+                } else {
 //                                        fetchSourceFromQueue(index!!, downloaded = downloaded ?: 0)
-                        loadPlaylistOrAlbum(index = index)
-                    }
+                    loadPlaylistOrAlbum(index = index)
                 }
             }
         }
@@ -1332,22 +1324,26 @@ class SharedViewModel(
                 }
 
                 UIEvent.Next -> {
+                    mediaSelection.cancel()
                     mediaPlayerHandler.onPlayerEvent(PlayerEvent.Next)
                 }
 
                 UIEvent.Previous -> {
+                    mediaSelection.cancel()
                     mediaPlayerHandler.onPlayerEvent(
                         PlayerEvent.Previous,
                     )
                 }
 
                 UIEvent.SkipToPrevious -> {
+                    mediaSelection.cancel()
                     mediaPlayerHandler.onPlayerEvent(
                         PlayerEvent.SkipToPrevious,
                     )
                 }
 
                 UIEvent.Stop -> {
+                    mediaSelection.cancel()
                     mediaPlayerHandler.onPlayerEvent(PlayerEvent.Stop)
                 }
 
