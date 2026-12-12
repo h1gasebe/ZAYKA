@@ -1,5 +1,5 @@
 diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
-index 047ee72..5a1909f 100644
+index 047ee72..d187f9a 100644
 --- a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
 +++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
 @@ -21,6 +21,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube
@@ -19,20 +19,22 @@ index 047ee72..5a1909f 100644
  
      override suspend fun getFormatFlow(videoId: String) = localDataSource.getNewFormatAsFlow(videoId)
  
-@@ -175,9 +176,9 @@ internal class StreamRepositoryImpl(
+@@ -175,11 +176,9 @@ internal class StreamRepositoryImpl(
                          formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
                      val audioFormat =
                          if (audioMimeType == null) {
 -                            formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
 -                                formatList.find { it.itag == audioTwinItag }
 -                            } else {
+-                                formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
+-                            }
 +                            formatList.find { it.itag == itag }
 +                                ?: audioTwinItag?.let { twin -> formatList.find { it.itag == twin } }
-+                                ?: formatList.firstOrNull { it.isAudio && !it.url.isNullOrEmpty() } else {
-                                 formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
-                             }
++                                ?: formatList.firstOrNull { it.isAudio && !it.url.isNullOrEmpty() }
                          } else {
-@@ -197,8 +198,12 @@ internal class StreamRepositoryImpl(
+                             // The decodable list rarely holds the chosen itag (Opus 251/774 are not AAC), and its
+                             // first entry is the lowest rate (139, ~48 kbps). Without an exact match, take the best.
+@@ -197,8 +196,12 @@ internal class StreamRepositoryImpl(
                          format = compatibleAudio.maxByOrNull { it.bitrate ?: 0 }
                          if (format == null) { emit(null); return@onSuccess }
                      }
@@ -47,7 +49,7 @@ index 047ee72..5a1909f 100644
                      }
                      if (muxed) {
                          format = formatList
-@@ -333,8 +338,8 @@ internal class StreamRepositoryImpl(
+@@ -333,8 +336,8 @@ internal class StreamRepositoryImpl(
                          )
                      }
                  }.onFailure {
@@ -58,7 +60,7 @@ index 047ee72..5a1909f 100644
                      emit(null)
                  }
          }.flowOn(Dispatchers.IO)
-@@ -434,4 +439,4 @@ internal class StreamRepositoryImpl(
+@@ -434,4 +437,4 @@ internal class StreamRepositoryImpl(
              }
          }
      }
