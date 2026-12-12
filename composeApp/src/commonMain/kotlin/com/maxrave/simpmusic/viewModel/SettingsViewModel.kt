@@ -376,7 +376,7 @@ class SettingsViewModel(
         getAudioEffects()
         getSpotifyCanvas()
         getAMAnimatedArtwork()
-        getUsingProxy()
+        observeProxySettings()
         getCanvasCache()
         getAutoCheckUpdate()
         getAIProvider()
@@ -1146,64 +1146,21 @@ class SettingsViewModel(
         }
     }
 
-    private fun getUsingProxy() {
+    // Each StateFlow has one producer for the lifetime of this view model. Settings writes
+    // must not start another set of never-ending DataStore collectors.
+    private fun observeProxySettings() {
         viewModelScope.launch {
-            dataStoreManager.usingProxy.collectLatest { usingProxy ->
-                if (usingProxy == DataStoreManager.TRUE) {
-                    getProxy()
-                }
-                _usingProxy.value = usingProxy == DataStoreManager.TRUE
-            }
+            dataStoreManager.usingProxy.collect { _usingProxy.value = it == DataStoreManager.TRUE }
         }
+        viewModelScope.launch { dataStoreManager.proxyHost.collect { _proxyHost.value = it } }
+        viewModelScope.launch { dataStoreManager.proxyPort.collect { _proxyPort.value = it } }
+        viewModelScope.launch { dataStoreManager.proxyType.collect { _proxyType.value = it } }
+        viewModelScope.launch { dataStoreManager.proxyUsername.collect { _proxyUsername.value = it } }
+        viewModelScope.launch { dataStoreManager.proxyPassword.collect { _proxyPassword.value = it } }
     }
 
     fun setUsingProxy(usingProxy: Boolean) {
-        viewModelScope.launch {
-            dataStoreManager.setUsingProxy(usingProxy)
-            getUsingProxy()
-            getProxy()
-        }
-    }
-
-    private fun getProxy() {
-        viewModelScope.launch {
-            val host =
-                launch {
-                    dataStoreManager.proxyHost.collect {
-                        _proxyHost.value = it
-                    }
-                }
-            val port =
-                launch {
-                    dataStoreManager.proxyPort.collect {
-                        _proxyPort.value = it
-                    }
-                }
-            val type =
-                launch {
-                    dataStoreManager.proxyType.collect {
-                        _proxyType.value = it
-                        log("getProxy: $it")
-                    }
-                }
-            val username =
-                launch {
-                    dataStoreManager.proxyUsername.collect {
-                        _proxyUsername.value = it
-                    }
-                }
-            val password =
-                launch {
-                    dataStoreManager.proxyPassword.collect {
-                        _proxyPassword.value = it
-                    }
-                }
-            host.join()
-            port.join()
-            type.join()
-            username.join()
-            password.join()
-        }
+        viewModelScope.launch { dataStoreManager.setUsingProxy(usingProxy) }
     }
 
     fun setProxy(
@@ -1211,7 +1168,7 @@ class SettingsViewModel(
         host: String,
         port: Int,
     ) {
-        log("setProxy: $proxyType, $host, $port")
+        // Proxy endpoints do not belong in the app log.
         viewModelScope.launch {
             dataStoreManager.setProxyType(proxyType)
             dataStoreManager.setProxyHost(host)
@@ -1223,7 +1180,7 @@ class SettingsViewModel(
         username: String,
         password: String,
     ) {
-        log("setProxyCredentials: username=$username")
+        // Keep account identifiers out of diagnostics.
         viewModelScope.launch {
             dataStoreManager.setProxyUsername(username)
             dataStoreManager.setProxyPassword(password)

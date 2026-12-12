@@ -31,7 +31,8 @@ import com.maxrave.simpmusic.utils.NetworkFirstInterceptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import multiplatform.network.cmptoast.AppContext
 import okhttp3.OkHttpClient
@@ -87,9 +88,10 @@ class SimpMusicApplication :
         // The persisted opt-in starts/stops the in-process SOCKS listener. No Android VPN permission
         // or VpnService is used; the workaround applies only to this app's selected YouTube hosts.
         applicationScope.launch {
-            dataStoreManager.getString(YOUTUBE_DPI_BYPASS_KEY).collectLatest { value ->
-                youtubeDpiBypass.setEnabled(value == "TRUE")
-            }
+            dataStoreManager.getString(YOUTUBE_DPI_BYPASS_KEY)
+                .map { it == "TRUE" }
+                .distinctUntilChanged()
+                .collect { enabled -> youtubeDpiBypass.setEnabled(enabled) }
         }
 
         // provide custom configuration
