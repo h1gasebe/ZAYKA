@@ -80,7 +80,7 @@ index 047ee72..4e04d8f 100644
 \ No newline at end of file
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-index 6cace1d..3c9a8fa 100644
+index 6cace1d..8725af4 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 @@ -74,18 +74,20 @@ import com.maxrave.media3.service.download.DownloadUtils
@@ -308,7 +308,7 @@ index 6cace1d..3c9a8fa 100644
 +                        eventListenerFactory { MediaCallTrace() }
 +                    }
 +                }
-+                .build(),
++                .build().withMediaHandshakeTimeout(),
          ),
      )
  
@@ -364,8 +364,54 @@ index 0000000..5546e41
 +        val nextId = AtomicInteger()
 +    }
 +}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt
+new file mode 100644
+index 0000000..843f957
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt
+@@ -0,0 +1,40 @@
++package com.maxrave.media3.di
++
++import com.maxrave.media3.service.mediasourcefactory.PlaybackNetworkPolicy
++import okhttp3.OkHttpClient
++import java.net.InetAddress
++import java.net.Socket
++import javax.net.ssl.SSLSocketFactory
++
++/** Only bound the TLS handshake on media CDN sockets. OkHttp resets SO_TIMEOUT
++ * before HTTP/1 reads and uses independent HTTP/2 stream deadlines. The client
++ * retains its original trust manager, certificate pinner and hostname verifier. */
++internal fun OkHttpClient.withMediaHandshakeTimeout(): OkHttpClient {
++    val trust = x509TrustManager ?: return this
++    return newBuilder().sslSocketFactory(MediaTlsFactory(sslSocketFactory), trust).build()
++}
++
++private class MediaTlsFactory(private val delegate: SSLSocketFactory) : SSLSocketFactory() {
++    override fun createSocket(socket: Socket, host: String, port: Int, autoClose: Boolean): Socket {
++        val tls = delegate.createSocket(socket, host, port, autoClose)
++        try {
++            if (PlaybackNetworkPolicy.isMediaCdn(host)) {
++                tls.soTimeout = PlaybackNetworkPolicy.handshakeLimit(tls.soTimeout)
++            }
++            return tls
++        } catch (failure: Exception) {
++            runCatching { tls.close() }
++            throw failure
++        }
++    }
++
++    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
++    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
++    override fun createSocket(): Socket = delegate.createSocket()
++    override fun createSocket(host: String, port: Int): Socket = delegate.createSocket(host, port)
++    override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port)
++    override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket =
++        delegate.createSocket(host, port, local, localPort)
++    override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket =
++        delegate.createSocket(host, port, local, localPort)
++}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
-index 66aee07..6a33c30 100644
+index 66aee07..47247d1 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 @@ -51,6 +51,7 @@ import com.maxrave.media3.audio.EightDAudioProcessor
@@ -393,7 +439,27 @@ index 66aee07..6a33c30 100644
  
      // ========== AutoMix Metadata Cache ==========
      // videoId -> audio analysis data from Tidal (populated externally when 320kbps stream is fetched)
-@@ -1799,6 +1801,9 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -1767,17 +1769,10 @@ internal class CrossfadeExoPlayerAdapter(
+             }
+ 
+             InternalState.ERROR -> {
++                cancelPrecaching()
++                clearAllPrecacheInternal()
+                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
+                 listeners.forEach { it.onIsPlayingChanged(false) }
+-                listeners.forEach {
+-                    it.onPlayerError(
+-                        PlayerError(
+-                            errorCode = 403,
+-                            errorCodeName = "ERROR_UNKNOWN",
+-                            message = "Can not extract playable URL or playback error",
+-                        ),
+-                    )
+-                }
+             }
+         }
+     }
+@@ -1799,6 +1794,9 @@ internal class CrossfadeExoPlayerAdapter(
  
          val mediaItem = playlist[index]
          val videoId = mediaItem.mediaId
@@ -403,7 +469,44 @@ index 66aee07..6a33c30 100644
  
          // While casting, playback starts on the receiver — never on a local ExoPlayer.
          castPlaybackRouter?.takeIf { isCastActive }?.let { router ->
-@@ -2028,7 +2033,7 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -1935,12 +1933,19 @@ internal class CrossfadeExoPlayerAdapter(
+                         loadAudioMetaIfNeeded(videoId)
+                     }
+ 
+-                    // Trigger precaching
++                    // A promoted player may already be ready and send no new READY event.
+                     triggerPrecachingInternal()
+                 } catch (e: Exception) {
+                     if (e is CancellationException) throw e
+                     Logger.e(TAG, "Load track error: ${e.message}", e)
+                     forwardingPlayer.suppressPlaybackEnded = false
++                    val failure = PlayerError(
++                        errorCode = PlaybackException.ERROR_CODE_UNSPECIFIED,
++                        errorCodeName = "ERROR_CODE_UNSPECIFIED",
++                        message = "Could not load track",
++                        cause = e,
++                    )
++                    listeners.forEach { it.onPlayerError(failure) }
+                     transitionToState(InternalState.ERROR)
+                 }
+             }
+@@ -1979,6 +1984,7 @@ internal class CrossfadeExoPlayerAdapter(
+                         }
+ 
+                         Player.STATE_READY -> {
++                            if (player !== currentPlayer) return
+                             // Always clear loading state when ExoPlayer is ready
+                             // (handles both initial load AND mid-playback rebuffer)
+                             if (cachedIsLoading && player == currentPlayer) {
+@@ -1991,6 +1997,7 @@ internal class CrossfadeExoPlayerAdapter(
+                             // Reset retry counter on successful playback
+                             retryCount = 0
+                             retryVideoId = null
++                            triggerPrecachingInternal()
+                         }
+ 
+                         Player.STATE_BUFFERING -> {
+@@ -2028,7 +2035,7 @@ internal class CrossfadeExoPlayerAdapter(
                      // Retry for source errors (expired/invalid stream URL)
                      // ERROR_CODE_PARSING_CONTAINER_MALFORMED (3001) = server returned non-media response (e.g. HTML error page)
                      // ERROR_CODE_IO_BAD_HTTP_STATUS (2004) = HTTP 403/410 from expired URL
@@ -412,7 +515,7 @@ index 66aee07..6a33c30 100644
                      // ERROR_CODE_IO_FILE_NOT_FOUND (2005) = the resolver served a cache hit as a bare
                      //   media id and the cached spans were evicted (or cleared) mid-read, so
                      //   DefaultDataSource fell through to FileDataSource on a scheme-less URI. Media3
-@@ -2037,15 +2042,22 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2037,15 +2044,22 @@ internal class CrossfadeExoPlayerAdapter(
                      //   and resolves a real URL.
                      val isRetryableSourceError = error.isRetryableSourceError()
  
@@ -437,7 +540,7 @@ index 66aee07..6a33c30 100644
                          }
                          return
                      }
-@@ -2072,15 +2084,19 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2072,15 +2086,19 @@ internal class CrossfadeExoPlayerAdapter(
                              val resumePositionMs = cachedPosition.coerceAtLeast(0L)
                              coroutineScope.launch {
                                  try {
@@ -458,7 +561,7 @@ index 66aee07..6a33c30 100644
                                      Logger.e(TAG, "Retry failed: ${e.message}", e)
                                      propagatePlayerError(error)
                                  }
-@@ -2159,6 +2175,25 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2159,6 +2177,25 @@ internal class CrossfadeExoPlayerAdapter(
                  }
              }
  
@@ -484,7 +587,7 @@ index 66aee07..6a33c30 100644
          player.addListener(listener)
          activePlayerListener = listener
      }
-@@ -2168,6 +2203,8 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2168,6 +2205,8 @@ internal class CrossfadeExoPlayerAdapter(
       * During crossfade the listener is on secondaryPlayer, not currentPlayer.
       */
      private fun cleanupPlayerListenerInternal() {
@@ -493,7 +596,17 @@ index 66aee07..6a33c30 100644
          activePlayerListener?.let { listener ->
              currentPlayer?.removeListener(listener)
              secondaryPlayer?.removeListener(listener)
-@@ -3471,7 +3508,11 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3367,6 +3406,9 @@ internal class CrossfadeExoPlayerAdapter(
+      */
+     private fun triggerPrecachingInternal() {
+         if (!precacheEnabled || playlist.isEmpty() || isCastActive) return
++        // A queue update or a deferred trigger can arrive even after the active load failed.
++        // Don't start two more resolutions while the requested item still needs the network.
++        if (internalState == InternalState.ERROR || currentPlayer?.playbackState != Player.STATE_READY) return
+ 
+         cancelPrecaching()
+         Logger.d(TAG, "Trigger precache")
+@@ -3471,7 +3513,11 @@ internal class CrossfadeExoPlayerAdapter(
      /** Source errors a fresh stream URL can fix; the codes are explained in [setupPlayerListenerInternal]. */
      private fun PlaybackException.isRetryableSourceError(): Boolean =
          errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
@@ -550,10 +663,10 @@ index f1d7fbb..6d61201 100644
  /**
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
 new file mode 100644
-index 0000000..4b9dda2
+index 0000000..d8c0da0
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,47 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import java.io.IOException
@@ -570,6 +683,13 @@ index 0000000..4b9dda2
 +    const val CONNECT_MS = 6_000L
 +    const val READ_MS = 8_000L
 +    const val RETRY_DELAY_MS = 350L
++    private const val HANDSHAKE_MS = 3_000
++
++    fun isMediaCdn(host: String): Boolean =
++        host.equals("googlevideo.com", true) || host.endsWith(".googlevideo.com", true)
++
++    fun handshakeLimit(existing: Int): Int =
++        if (existing == 0) HANDSHAKE_MS else minOf(existing, HANDSHAKE_MS)
 +
 +    fun needsNewUrl(status: Int?): Boolean = status == 403 || status == 410
 +
@@ -596,10 +716,10 @@ index 0000000..4b9dda2
 +}
 diff --git a/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
 new file mode 100644
-index 0000000..99ad130
+index 0000000..5e3646e
 --- /dev/null
 +++ b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,62 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import org.junit.Assert.assertEquals
@@ -648,6 +768,18 @@ index 0000000..99ad130
 +        assertEquals(32L, policy.chunkSize(32, 4096))
 +        assertEquals(4096L, policy.chunkSize(-1, 4096))
 +        assertEquals(4096L, policy.chunkSize(8192, 4096))
++    }
++
++    @Test fun separateHandshakeBudgetForMediaOnly() {
++        assertTrue(policy.isMediaCdn("r1.EXAMPLE.GoogleVideo.com"))
++        assertTrue(policy.isMediaCdn("googlevideo.com"))
++        assertFalse(policy.isMediaCdn("notgooglevideo.com"))
++        assertFalse(policy.isMediaCdn("googlevideo.com.example.org"))
++        assertFalse(policy.isMediaCdn("music.youtube.com"))
++        assertEquals(3000, policy.handshakeLimit(0))
++        assertEquals(3000, policy.handshakeLimit(8000))
++        assertEquals(900, policy.handshakeLimit(900))
++        assertEquals(8000L, policy.READ_MS)
 +    }
 +}
 diff --git a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/BraveNewPipeUtils.kt b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/BraveNewPipeUtils.kt
