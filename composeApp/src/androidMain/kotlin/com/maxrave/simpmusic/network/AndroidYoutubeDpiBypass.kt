@@ -77,8 +77,13 @@ class AndroidYoutubeDpiBypass(context: Context) {
             // Stop routing through the proxy before shutting down its listener.
             proxySelector.enabled = false
             if (ByeDpi.isLoaded() && ByeDpi.state.value !is ByeDpi.State.Idle) {
-                runCatching { ByeDpi.stop() }
-                    .onFailure { Log.w(TAG, "Could not stop the local ByeDPI proxy cleanly", it) }
+                try {
+                    ByeDpi.stop()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w(TAG, "Could not stop the local ByeDPI proxy cleanly", failure)
+                }
             }
         }
     }
@@ -89,17 +94,17 @@ class AndroidYoutubeDpiBypass(context: Context) {
 
         override fun select(uri: URI): List<Proxy> {
             val host = uri.host?.lowercase() ?: return fallback?.select(uri) ?: listOf(Proxy.NO_PROXY)
-            if (!enabled || !YOUTUBE_HOSTS.any { host == it || host.endsWith(".$it") }) {
+            if (!enabled || ByeDpi.state.value !is ByeDpi.State.Running || !YOUTUBE_HOSTS.any { host == it || host.endsWith(".$it") }) {
                 return fallback?.select(uri) ?: listOf(Proxy.NO_PROXY)
             }
-            if (reportedHosts.add(host)) {
-                Logger.i(TAG, "ProxySelector chose local SOCKS5 for YouTube host $host")
+            if (reportedRoute.compareAndSet(false, true)) {
+                Logger.i(TAG, "Selected local SOCKS5 for media traffic")
             }
             return listOf(LOCAL_SOCKS, Proxy.NO_PROXY)
         }
 
         override fun connectFailed(uri: URI, socketAddress: SocketAddress, exception: java.io.IOException) {
-            Logger.w(TAG, "Proxy connection failed for ${uri.host} via $socketAddress: ${exception.message}")
+            Logger.w(TAG, "Proxy connection failed: ${exception.javaClass.simpleName}")
             fallback?.connectFailed(uri, socketAddress, exception)
         }
     }
@@ -119,7 +124,7 @@ class AndroidYoutubeDpiBypass(context: Context) {
             "youtu.be",
         )
         val selectorInstallLock = Any()
-        val reportedHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val reportedRoute = java.util.concurrent.atomic.AtomicBoolean(false)
 
         @Volatile
         var installed = false

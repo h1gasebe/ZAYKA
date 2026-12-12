@@ -1,0 +1,1175 @@
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
+index 047ee72..5a1909f 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
+@@ -21,6 +21,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube
+ import com.maxrave.kotlinytmusicscraper.models.MediaType
+ import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
+ import com.maxrave.logger.Logger
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.IO
+ import kotlinx.coroutines.flow.Flow
+@@ -38,7 +39,7 @@ internal class StreamRepositoryImpl(
+             localDataSource.insertNewFormat(newFormat)
+         }
+ 
+-    override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> = flow { emit(localDataSource.getNewFormat(videoId)) }.flowOn(Dispatchers.Main)
++    override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> = flow { emit(localDataSource.getNewFormat(videoId)) }.flowOn(Dispatchers.IO)
+ 
+     override suspend fun getFormatFlow(videoId: String) = localDataSource.getNewFormatAsFlow(videoId)
+ 
+@@ -175,9 +176,9 @@ internal class StreamRepositoryImpl(
+                         formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
+                     val audioFormat =
+                         if (audioMimeType == null) {
+-                            formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
+-                                formatList.find { it.itag == audioTwinItag }
+-                            } else {
++                            formatList.find { it.itag == itag }
++                                ?: audioTwinItag?.let { twin -> formatList.find { it.itag == twin } }
++                                ?: formatList.firstOrNull { it.isAudio && !it.url.isNullOrEmpty() } else {
+                                 formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
+                             }
+                         } else {
+@@ -197,8 +198,12 @@ internal class StreamRepositoryImpl(
+                         format = compatibleAudio.maxByOrNull { it.bitrate ?: 0 }
+                         if (format == null) { emit(null); return@onSuccess }
+                     }
+-                    if (format == null) {
+-                        format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
++                    if (format == null && (isVideo || muxed)) {
++                        format = formatList.lastOrNull { !it.url.isNullOrEmpty() }
++                    }
++                    if (format == null && !isVideo && !muxed) {
++                        emit(null)
++                        return@onSuccess
+                     }
+                     if (muxed) {
+                         format = formatList
+@@ -333,8 +338,8 @@ internal class StreamRepositoryImpl(
+                         )
+                     }
+                 }.onFailure {
+-                    it.printStackTrace()
+-                    Logger.e("Stream", "Error: ${it.message}")
++                    if (it is CancellationException) throw it
++                    Logger.e("Stream", "Resolution failed: ${it::class.simpleName}")
+                     emit(null)
+                 }
+         }.flowOn(Dispatchers.IO)
+@@ -434,4 +439,4 @@ internal class StreamRepositoryImpl(
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
+index 6cace1d..3c9a8fa 100644
+--- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
+@@ -74,18 +74,20 @@ import com.maxrave.media3.service.download.DownloadUtils
+ import com.maxrave.media3.service.mediasourcefactory.LiveStreamAwareLoadErrorHandlingPolicy
+ import com.maxrave.media3.service.mediasourcefactory.LiveStreamDetectedException
+ import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
++import com.maxrave.media3.service.mediasourcefactory.PlaybackNetworkPolicy
++import com.maxrave.media3.service.mediasourcefactory.ResolutionFailed
+ import com.maxrave.media3.service.mediasourcefactory.liveStreamDataSourceFactory
+ import com.maxrave.media3.utils.CoilBitmapLoader
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.flow.first
+-import kotlinx.coroutines.flow.firstOrNull
++import kotlinx.coroutines.withTimeoutOrNull
+ import kotlinx.coroutines.flow.lastOrNull
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.runBlocking
+ import okhttp3.OkHttpClient
+-import okhttp3.logging.HttpLoggingInterceptor
++import java.io.InterruptedIOException
+ import org.koin.android.ext.koin.androidApplication
+ import org.koin.android.ext.koin.androidContext
+ import org.koin.core.context.loadKoinModules
+@@ -94,7 +96,7 @@ import org.koin.dsl.module
+ import org.simpmusic.cast.initCast
+ import org.simpmusic.cast.wrapWithCastPlayer
+ import java.net.Proxy
+-import kotlin.time.Duration.Companion.seconds
++import java.util.concurrent.TimeUnit
+ 
+ /**
+  * Required repository first initialization
+@@ -266,133 +268,48 @@ private fun provideResolvingDataSourceFactory(
+     streamRepository: StreamRepository,
+     coroutineScope: CoroutineScope,
+ ): DataSource.Factory {
+-    val chunkLength = 10 * 512 * 1024L
+     return ResolvingDataSource.Factory(cacheDataSourceFactory) { dataSpec ->
+-        val mediaId = dataSpec.key ?: error("No media id")
++        val mediaId = dataSpec.key ?: throw ResolutionFailed()
++        val isVideo = mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)
+         val videoId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+-        // A live broadcast reached a progressive source that was built before it was known to be
+-        // live; failing it is what gets the track rebuilt as HLS — see LiveStreamDetectedException.
+         if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
+-        Logger.d("Stream", mediaId)
+-        Logger.d("Stream", mediaId.startsWith(MERGING_DATA_TYPE.VIDEO).toString())
+-        if (downloadCache.isFullyCached(mediaId, dataSpec.position)) {
+-            // Only on the first chunk: the subrange below makes the resolver run once per
+-            // chunk, and updateFormat is a fire-and-forget youTube.player() call with no
+-            // in-flight dedup, so leaving it ungated would fan out one request per 5 MiB.
+-            if (dataSpec.position == 0L) {
+-                coroutineScope.launch(Dispatchers.IO) {
+-                    streamRepository.updateFormat(
+-                        if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
+-                            mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+-                        } else {
+-                            mediaId
+-                        },
+-                    )
+-                }
+-            }
+-            Logger.d("Stream", "Downloaded $mediaId")
+-            return@Factory dataSpec.subrange(dataSpec.uriPositionOffset, chunkLength)
+-        }
+-        if (playerCache.isFullyCached(mediaId, dataSpec.position)) {
+-            // See the note above: once per track, not once per chunk.
++
++        // subrange takes an offset relative to the request, not uriPositionOffset. Never
++        // expand a short range or allow a cache-only open to outlive the chunk we checked.
++        val chunk = dataSpec.subrange(0L, PlaybackNetworkPolicy.chunkSize(dataSpec.length, 5L * 1024 * 1024))
++        if (downloadCache.isFullyCached(mediaId, dataSpec.position) ||
++            playerCache.isFullyCached(mediaId, dataSpec.position)
++        ) {
+             if (dataSpec.position == 0L) {
+-                coroutineScope.launch(Dispatchers.IO) {
+-                    streamRepository.updateFormat(
+-                        if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
+-                            mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+-                        } else {
+-                            mediaId
+-                        },
+-                    )
+-                }
++                coroutineScope.launch(Dispatchers.IO) { streamRepository.updateFormat(videoId) }
+             }
+-            Logger.d("Stream", "Cached $mediaId")
+-            // Every byte is on disk right now, so CacheDataSource can serve this chunk
+-            // without ever reaching upstream, and the bare media id is safe as the URI.
+-            //
+-            // It is only safe for ONE chunk though. A bare id has no scheme, so
+-            // DefaultDataSource routes it to FileDataSource, not to OkHttp — the failure
+-            // is FileNotFoundException (ERROR_CODE_IO_FILE_NOT_FOUND), which Media3 lists
+-            // as non-retriable and which CrossfadeExoPlayerAdapter does not recover from
+-            // either. Meanwhile CacheDataSource.read() walks span to span inside a single
+-            // open() without consulting this resolver again, so an unbounded DataSpec
+-            // would stake the whole remaining track on a snapshot taken here: one LRU
+-            // eviction (precache and downloads write to playerCache concurrently) or one
+-            // "clear cache" tap mid-song and playback dies with no way back.
+-            // Capping to chunkLength forces a re-check at every chunk boundary, so a
+-            // cache that shrinks under us falls back to resolving a real URL.
+-            return@Factory dataSpec.subrange(dataSpec.uriPositionOffset, chunkLength)
++            return@Factory chunk
+         }
+-        var dataSpecReturn: DataSpec = dataSpec
+-        var resolved = false
+-        runBlocking(Dispatchers.IO) {
+-            if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
+-                val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+-                streamRepository.getNewFormat(id).lastOrNull()?.let {
+-                    val videoUrl = it.videoUrl
+-                    if (videoUrl != null && it.expiredTime > now()) {
+-                        Logger.d("Stream", videoUrl)
+-                        Logger.d("Stream", "Video from format")
+-                        val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
+-                        Logger.d("Stream", "is 403 $is403Url")
+-                        if (!is403Url) {
+-                            dataSpecReturn = dataSpec.withUri(videoUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+-                            resolved = true
+-                            return@runBlocking
+-                        }
++
++        // A HEAD request cannot establish that the real byte range is readable. Open it
++        // once. The player invalidates the signed URL on an actual 403/410 response.
++        val url = try {
++            runBlocking(Dispatchers.IO) {
++                withTimeoutOrNull(PlaybackNetworkPolicy.RESOLVE_MS) {
++                    val format = streamRepository.getNewFormat(mediaId).lastOrNull()
++                    val cached = format?.takeIf { it.expiredTime > now() }?.let {
++                        if (isVideo) it.videoUrl else it.audioUrl
+                     }
+-                }
+-                streamRepository
+-                    .getStream(
++                    cached?.takeIf { it.isNotBlank() } ?: streamRepository.getStream(
+                         dataStoreManager,
+-                        id,
++                        videoId,
+                         isDownloading = false,
+-                        isVideo = true,
++                        isVideo = isVideo,
+                     ).lastOrNull()
+-                    ?.let {
+-                        Logger.d("Stream", it)
+-                        Logger.d("Stream", "Video")
+-                        dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+-                        resolved = true
+-                    }
+-            } else {
+-                streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
+-                    val audioUrl = it.audioUrl
+-                    if (audioUrl != null && it.expiredTime > now()) {
+-                        Logger.d("Stream", audioUrl)
+-                        Logger.d("Stream", "Audio from format")
+-                        val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
+-                        Logger.d("Stream", "is 403 $is403Url")
+-                        if (!is403Url) {
+-                            dataSpecReturn = dataSpec.withUri(audioUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+-                            resolved = true
+-                            return@runBlocking
+-                        }
+-                    }
+                 }
+-                streamRepository
+-                    .getStream(
+-                        dataStoreManager,
+-                        mediaId,
+-                        isDownloading = false,
+-                        isVideo = false,
+-                    ).lastOrNull()
+-                    ?.let {
+-                        Logger.d("Stream", it)
+-                        Logger.d("Stream", "Audio")
+-                        dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+-                        resolved = true
+-                    }
+             }
++        } catch (interrupted: InterruptedException) {
++            Thread.currentThread().interrupt()
++            throw InterruptedIOException("Media resolution cancelled").apply { initCause(interrupted) }
+         }
+-        // getStream above is where a live broadcast is first recognised. Its HLS playlist URL must
+-        // not be read as a file, so this source fails and the track is rebuilt as HLS.
+         if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
+-        if (!resolved) {
+-            Logger.e("Stream", "Failed to resolve stream URL for $mediaId")
+-            throw java.io.IOException("Failed to resolve stream URL for $mediaId")
+-        }
+-        return@Factory dataSpecReturn
++        if (url.isNullOrBlank()) throw ResolutionFailed()
++        chunk.withUri(url.toUri())
+     }
+ }
+ 
+@@ -546,7 +463,7 @@ private fun provideCacheDataSource(
+         ).setCacheWriteDataSinkFactory(null)
+         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+ 
+-/** The network underneath every player source: OkHttp behind the user's proxy, with header logging. */
++/** Limit idle time, never the total duration of a healthy stream. No signed URLs in logs. */
+ @UnstableApi
+ private fun provideHttpDataSourceFactory(
+     context: Context,
+@@ -557,16 +474,15 @@ private fun provideHttpDataSourceFactory(
+         OkHttpDataSource.Factory(
+             OkHttpClient
+                 .Builder()
+-                .connectTimeout(30.seconds)
+-                .readTimeout(30.seconds)
+-                .proxy(
+-                    proxy,
+-                ).addInterceptor(
+-                    HttpLoggingInterceptor()
+-                        .apply {
+-                            level = HttpLoggingInterceptor.Level.HEADERS
+-                        },
+-                ).build(),
++                .connectTimeout(PlaybackNetworkPolicy.CONNECT_MS, TimeUnit.MILLISECONDS)
++                .readTimeout(PlaybackNetworkPolicy.READ_MS, TimeUnit.MILLISECONDS)
++                .proxy(proxy)
++                .apply {
++                    if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
++                        eventListenerFactory { MediaCallTrace() }
++                    }
++                }
++                .build(),
+         ),
+     )
+ 
+@@ -648,4 +564,4 @@ fun setServiceActivitySession(
+     musicService: IBinder?,
+ ) {
+     (musicService as? SimpleMediaService.MusicBinder)?.setActivitySession(context, cls)
+-}
+\ No newline at end of file
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
+new file mode 100644
+index 0000000..5546e41
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
+@@ -0,0 +1,39 @@
++package com.maxrave.media3.di
++
++import android.os.SystemClock
++import android.util.Log
++import okhttp3.Call
++import okhttp3.EventListener
++import okhttp3.Handshake
++import okhttp3.Response
++import java.io.IOException
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Proxy
++import java.util.concurrent.atomic.AtomicInteger
++
++/** Debug-only timings. No hosts, URL, cookies, device IDs or exception messages. */
++internal class MediaCallTrace : EventListener() {
++    private val id = nextId.incrementAndGet()
++    private val start = SystemClock.elapsedRealtime()
++
++    private fun mark(event: String) {
++        Log.d("SimpTransport", "id=$id ms=${SystemClock.elapsedRealtime() - start} $event")
++    }
++
++    override fun callStart(call: Call) = mark("start")
++    override fun dnsStart(call: Call, domainName: String) = mark("dnsStart")
++    override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) = mark("dnsEnd")
++    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = mark("connect ${proxy.type()}")
++    override fun secureConnectStart(call: Call) = mark("tlsStart")
++    override fun secureConnectEnd(call: Call, handshake: Handshake?) = mark("tlsEnd")
++    override fun responseHeadersEnd(call: Call, response: Response) = mark("headers ${response.code}")
++    override fun responseBodyStart(call: Call) = mark("bodyStart")
++    override fun responseBodyEnd(call: Call, byteCount: Long) = mark("bodyEnd bytes=$byteCount")
++    override fun callFailed(call: Call, ioe: IOException) = mark("failure ${ioe.javaClass.simpleName}")
++    override fun callEnd(call: Call) = mark("end")
++
++    private companion object {
++        val nextId = AtomicInteger()
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
+index 66aee07..6a33c30 100644
+--- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
+@@ -51,6 +51,7 @@ import com.maxrave.media3.audio.EightDAudioProcessor
+ import com.maxrave.media3.audio.EqualizerAudioProcessor
+ import com.maxrave.media3.audio.EqualizerCurve
+ import com.maxrave.media3.audio.SleepFadeAudioProcessor
++import com.maxrave.media3.service.mediasourcefactory.PlaybackNetworkPolicy
+ import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
+ import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
+ import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
+@@ -232,6 +233,7 @@ internal class CrossfadeExoPlayerAdapter(
+     // Only ONE listener instance, attached to ONE ExoPlayer at a time.
+     // Swapped between players during crossfade.
+     private var activePlayerListener: Player.Listener? = null
++    private var audioTrace: Pair<ExoPlayer, androidx.media3.exoplayer.analytics.AnalyticsListener>? = null
+ 
+     // ========== Audio Focus (manual, session-scoped) — #2155 ==========
+     // The multi-player swap model means audio focus must NOT be tied to any single
+@@ -486,7 +488,7 @@ internal class CrossfadeExoPlayerAdapter(
+     // Track retry attempts per media item to avoid infinite retry loops
+     private var retryCount = 0
+     private var retryVideoId: String? = null
+-    private val maxRetryCount = 2
++    private val maxRetryCount = 1
+ 
+     // ========== AutoMix Metadata Cache ==========
+     // videoId -> audio analysis data from Tidal (populated externally when 320kbps stream is fetched)
+@@ -1799,6 +1801,9 @@ internal class CrossfadeExoPlayerAdapter(
+ 
+         val mediaItem = playlist[index]
+         val videoId = mediaItem.mediaId
++        if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
++            android.util.Log.d("SimpPlayback", "load")
++        }
+ 
+         // While casting, playback starts on the receiver — never on a local ExoPlayer.
+         castPlaybackRouter?.takeIf { isCastActive }?.let { router ->
+@@ -2028,7 +2033,7 @@ internal class CrossfadeExoPlayerAdapter(
+                     // Retry for source errors (expired/invalid stream URL)
+                     // ERROR_CODE_PARSING_CONTAINER_MALFORMED (3001) = server returned non-media response (e.g. HTML error page)
+                     // ERROR_CODE_IO_BAD_HTTP_STATUS (2004) = HTTP 403/410 from expired URL
+-                    // ERROR_CODE_IO_NETWORK_CONNECTION_FAILED (2001) = connection refused
++                    // Transport errors and rate limiting are handled only by the loader.
+                     // ERROR_CODE_IO_FILE_NOT_FOUND (2005) = the resolver served a cache hit as a bare
+                     //   media id and the cached spans were evicted (or cleared) mid-read, so
+                     //   DefaultDataSource fell through to FileDataSource on a scheme-less URI. Media3
+@@ -2037,15 +2042,22 @@ internal class CrossfadeExoPlayerAdapter(
+                     //   and resolves a real URL.
+                     val isRetryableSourceError = error.isRetryableSourceError()
+ 
+-                    val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
++                    val failedIndex = localCurrentMediaItemIndex
++                    val failedLoad = currentLoadJob
++                    val currentVideoId = playlist.getOrNull(failedIndex)?.mediaId
++                    fun stillCurrent(): Boolean =
++                        currentLoadJob === failedLoad && player === currentPlayer &&
++                            localCurrentMediaItemIndex == failedIndex && playlist.getOrNull(failedIndex)?.mediaId == currentVideoId &&
++                            !isCastActive
+                     // The progressive resolver found this track to be a live broadcast. Loading it
+                     // again builds an HLS source instead — see LiveStreamDetectedException. Not a
+                     // retry, and not counted as one: it is a different source, not the same one again.
+                     if (error.isLiveStreamDetected() && currentVideoId != null) {
+                         Logger.w(TAG, "$currentVideoId is a live stream; loading it again as HLS")
+                         coroutineScope.launch {
++                            if (!stillCurrent()) return@launch
+                             precachedPlayers.remove(currentVideoId)?.player?.release()
+-                            loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
++                            loadAndPlayTrackInternal(failedIndex, 0L, shouldPlay = internalPlayWhenReady)
+                         }
+                         return
+                     }
+@@ -2072,15 +2084,19 @@ internal class CrossfadeExoPlayerAdapter(
+                             val resumePositionMs = cachedPosition.coerceAtLeast(0L)
+                             coroutineScope.launch {
+                                 try {
++                                    if (!stillCurrent()) return@launch
+                                     // Invalidate cached format so ResolvingDataSource fetches a fresh URL
+                                     streamRepository.invalidateFormat(currentVideoId)
+                                     streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}$currentVideoId")
++                                    // Both writes suspend. The user may already be on another track.
++                                    if (!stillCurrent()) return@launch
+                                     // Evict from precache (it may hold a stale player)
+                                     precachedPlayers.remove(currentVideoId)?.player?.release()
+                                     // Reload the track at the saved position
+-                                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, resumePositionMs, shouldPlay = true)
++                                    loadAndPlayTrackInternal(failedIndex, resumePositionMs, shouldPlay = internalPlayWhenReady)
+                                 } catch (e: Exception) {
+                                     if (e is CancellationException) throw e
++                                    if (!stillCurrent()) return@launch
+                                     Logger.e(TAG, "Retry failed: ${e.message}", e)
+                                     propagatePlayerError(error)
+                                 }
+@@ -2159,6 +2175,25 @@ internal class CrossfadeExoPlayerAdapter(
+                 }
+             }
+ 
++        if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
++            val trace = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
++                override fun onAudioPositionAdvancing(
++                    eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
++                    playoutStartSystemTimeMs: Long,
++                ) {
++                    android.util.Log.d("SimpPlayback", "audio startMs=$playoutStartSystemTimeMs")
++                }
++
++                override fun onPlaybackStateChanged(
++                    eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
++                    state: Int,
++                ) {
++                    android.util.Log.d("SimpPlayback", "state=$state")
++                }
++            }
++            player.addAnalyticsListener(trace)
++            audioTrace = player to trace
++        }
+         player.addListener(listener)
+         activePlayerListener = listener
+     }
+@@ -2168,6 +2203,8 @@ internal class CrossfadeExoPlayerAdapter(
+      * During crossfade the listener is on secondaryPlayer, not currentPlayer.
+      */
+     private fun cleanupPlayerListenerInternal() {
++        audioTrace?.let { (owner, listener) -> owner.removeAnalyticsListener(listener) }
++        audioTrace = null
+         activePlayerListener?.let { listener ->
+             currentPlayer?.removeListener(listener)
+             secondaryPlayer?.removeListener(listener)
+@@ -3471,7 +3508,11 @@ internal class CrossfadeExoPlayerAdapter(
+     /** Source errors a fresh stream URL can fix; the codes are explained in [setupPlayerListenerInternal]. */
+     private fun PlaybackException.isRetryableSourceError(): Boolean =
+         errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+-            errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
++            (errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
++                PlaybackNetworkPolicy.needsNewUrl(
++                    generateSequence<Throwable>(this) { it.cause }.take(12)
++                        .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode,
++                )) ||
+             errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
+ 
+     private fun clearPrecacheExceptCurrentInternal() {
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
+index f1d7fbb..6d61201 100644
+--- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
+@@ -5,6 +5,7 @@ import androidx.core.net.toUri
+ import androidx.media3.common.C
+ import androidx.media3.common.util.UnstableApi
+ import androidx.media3.datasource.DataSource
++import androidx.media3.datasource.HttpDataSource
+ import androidx.media3.datasource.ResolvingDataSource
+ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+@@ -33,15 +34,22 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
+     // take(): a cause chain is not supposed to loop, but nothing stops one from doing so.
+     generateSequence(this) { it.cause }.take(8).any { it is LiveStreamDetectedException }
+ 
+-/**
+- * The default retry policy, except that a [LiveStreamDetectedException] is never retried. Retrying
+- * cannot succeed — the resolver throws it again at once — and the default backs off for several
+- * seconds before giving up, which the listener would sit through in silence before the stream starts.
+- */
++/** Only progressive media uses this policy. Live HLS has its own source and retry rules. */
+ @UnstableApi
+ internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
+-    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+-        if (loadErrorInfo.exception.isLiveStreamDetected()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
++    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
++        val failure = loadErrorInfo.exception
++        if (failure.isLiveStreamDetected()) return C.TIME_UNSET
++        val chain = generateSequence<Throwable>(failure) { it.cause }.take(12)
++        val status = chain.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
++        val delay = PlaybackNetworkPolicy.retryDelay(
++            failure,
++            status,
++            loadErrorInfo.errorCount,
++            chain.any { it is HttpDataSource.HttpDataSourceException },
++        ) ?: return super.getRetryDelayMsFor(loadErrorInfo)
++        return if (delay < 0L) C.TIME_UNSET else delay
++    }
+ }
+ 
+ /**
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
+new file mode 100644
+index 0000000..4b9dda2
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
+@@ -0,0 +1,40 @@
++package com.maxrave.media3.service.mediasourcefactory
++
++import java.io.IOException
++import java.io.InterruptedIOException
++import java.net.SocketTimeoutException
++import javax.net.ssl.SSLHandshakeException
++import javax.net.ssl.SSLPeerUnverifiedException
++
++/** An exhausted resolver has already tried the applicable extractors. */
++internal class ResolutionFailed(cause: Throwable? = null) : IOException("Could not resolve media", cause)
++
++internal object PlaybackNetworkPolicy {
++    const val RESOLVE_MS = 15_000L
++    const val CONNECT_MS = 6_000L
++    const val READ_MS = 8_000L
++    const val RETRY_DELAY_MS = 350L
++
++    fun needsNewUrl(status: Int?): Boolean = status == 403 || status == 410
++
++    // A real rejected URL is refreshed by the player. Never retry that URL at the loader too.
++    // null delegates non-network failures (including cache and parser errors) to Media3.
++    fun retryDelay(
++        failure: IOException,
++        status: Int?,
++        errorCount: Int,
++        httpFailure: Boolean,
++    ): Long? {
++        val causes = generateSequence<Throwable>(failure) { it.cause }.take(12)
++        if (causes.any {
++                it is ResolutionFailed || it is SSLHandshakeException || it is SSLPeerUnverifiedException ||
++                    (it is InterruptedIOException && it !is SocketTimeoutException)
++            }
++        ) return -1L
++        if (status != null && status !in setOf(408, 500, 502, 503, 504)) return -1L
++        if (status == null && !httpFailure && causes.none { it is SocketTimeoutException }) return null
++        return if (errorCount == 1) RETRY_DELAY_MS else -1L
++    }
++
++    fun chunkSize(requested: Long, cap: Long): Long = if (requested < 0L) cap else minOf(requested, cap)
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
+new file mode 100644
+index 0000000..99ad130
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
+@@ -0,0 +1,50 @@
++package com.maxrave.media3.service.mediasourcefactory
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.io.IOException
++import java.io.InterruptedIOException
++import java.net.SocketTimeoutException
++import javax.net.ssl.SSLHandshakeException
++
++class PlaybackNetworkPolicyTest {
++    private val policy = PlaybackNetworkPolicy
++
++    @Test fun expiredUrlsHaveOneOwner() {
++        for (code in listOf(403, 410)) {
++            assertTrue(policy.needsNewUrl(code))
++            assertEquals(-1L, policy.retryDelay(IOException(), code, 1, true))
++        }
++        for (code in listOf(400, 401, 404, 416, 429, 503, null)) {
++            assertFalse(policy.needsNewUrl(code))
++        }
++    }
++
++    @Test fun noRetryOnCancellationRateLimitOrResolutionFailure() {
++        for (error in listOf(InterruptedIOException(), SSLHandshakeException("failed"), ResolutionFailed())) {
++            assertEquals(-1L, policy.retryDelay(IOException(error), null, 1, true))
++        }
++        for (code in listOf(401, 404, 416, 429)) {
++            assertEquals(-1L, policy.retryDelay(IOException(), code, 1, true))
++        }
++    }
++
++    @Test fun oneRetryForStalledSocketAndTemporaryServerErrors() {
++        for (code in listOf(408, 500, 502, 503, 504, null)) {
++            val failure = IOException(SocketTimeoutException())
++            assertEquals(350L, policy.retryDelay(failure, code, 1, true))
++            assertEquals(-1L, policy.retryDelay(failure, code, 2, true))
++            assertEquals(-1L, policy.retryDelay(failure, code, 3, true))
++        }
++        assertNull(policy.retryDelay(IOException(), null, 1, false))
++    }
++
++    @Test fun neverExtendBoundedRanges() {
++        assertEquals(32L, policy.chunkSize(32, 4096))
++        assertEquals(4096L, policy.chunkSize(-1, 4096))
++        assertEquals(4096L, policy.chunkSize(8192, 4096))
++    }
++}
+diff --git a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/BraveNewPipeUtils.kt b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/BraveNewPipeUtils.kt
+index 1164f1c..611e02b 100644
+--- a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/BraveNewPipeUtils.kt
++++ b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/BraveNewPipeUtils.kt
+@@ -19,32 +19,26 @@ internal fun List<Pair<Int, String>>.hasRequiredItags(): Boolean {
+ }
+ 
+ private val streamHealthCheckClient: OkHttpClient by lazy {
+-    OkHttpClient
+-        .Builder()
+-        .build()
++    OkHttpClient.Builder().callTimeout(3, java.util.concurrent.TimeUnit.SECONDS).build()
+ }
+ 
+-/**
+- * Pick one random URL whose itag belongs to [ITAG.AUDIO] or [ITAG.VIDEO] and HEAD it. Returns true
+- * only when the response code is in the 200..299 range. We only health-check those URLs because
+- * they are the ones the player will actually use; lower-quality extras can stay unverified.
+- */
+-internal fun List<Pair<Int, String>>.headCheckRandomStream(): Boolean {
+-    val required = ITAG.AUDIO + ITAG.VIDEO
+-    val candidate = this.filter { it.first in required }.randomOrNull() ?: return false
+-    return runCatching {
+-        val request =
+-            okhttp3.Request
+-                .Builder()
+-                .head()
+-                .url(candidate.second)
+-                .build()
+-        streamHealthCheckClient.newCall(request).execute().use { response ->
+-            response.code in 200..299
+-        }
+-    }.getOrDefault(false)
++/** HEAD is a signature hint, not a transfer test. Never discard the cipher table on
++ * timeout, 405, rate limiting or a transient CDN failure. Media3 opens the actual range. */
++internal fun List<Pair<Int, String>>.signatureRejected(): Boolean {
++    val candidate = firstOrNull { it.first in ITAG.AUDIO } ?: return false
++    return try {
++        val request = okhttp3.Request.Builder().head().url(candidate.second).build()
++        val code = streamHealthCheckClient.newCall(request).readInterruptibly { it.code }
++        if (code == 429) throw RateLimited()
++        code == 403 || code == 410
++    } catch (failure: IOException) {
++        if (failure is RateLimited) throw failure
++        com.maxrave.logger.Logger.w("Extractor", "Signature probe inconclusive: ${failure.javaClass.simpleName}")
++        false
++    }
+ }
+ 
++internal class RateLimited : IOException("Media endpoint returned HTTP 429")
+ class BraveNewPipeDownloaderImpl(
+     proxy: Proxy?,
+ ) : Downloader() {
+@@ -52,6 +46,7 @@ class BraveNewPipeDownloaderImpl(
+         OkHttpClient
+             .Builder()
+             .proxy(proxy)
++            .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+             .build()
+ 
+     @Throws(IOException::class, ReCaptchaException::class)
+@@ -79,17 +74,12 @@ class BraveNewPipeDownloaderImpl(
+             }
+         }
+ 
+-        val response = client.newCall(requestBuilder.build()).execute()
+-
+-        if (response.code == 429) {
+-            response.close()
+-
+-            throw ReCaptchaException("reCaptcha Challenge requested", url)
++        return client.newCall(requestBuilder.build()).readInterruptibly { response ->
++            if (response.code == 429) throw ReCaptchaException("reCaptcha Challenge requested", url)
++            Response(
++                response.code, response.message, response.headers.toMultimap(),
++                response.body.string(), response.request.url.toString(),
++            )
+         }
+-
+-        val responseBodyToReturn = response.body?.string()
+-
+-        val latestUrl = response.request.url.toString()
+-        return Response(response.code, response.message, response.headers.toMultimap(), responseBodyToReturn, latestUrl)
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.android.kt b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.android.kt
+index d7eddb8..ed6cc4a 100644
+--- a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.android.kt
++++ b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.android.kt
+@@ -9,6 +9,11 @@ import dev.maxrave.pipepipe.extractor.NewPipe
+ import dev.maxrave.pipepipe.extractor.ServiceList
+ import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeApiDecoder
+ import dev.maxrave.pipepipe.extractor.stream.StreamInfo
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.runInterruptible
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
+ import okio.FileSystem
+ import okio.IOException
+ import okio.Path.Companion.toPath
+@@ -20,6 +25,22 @@ private const val TAG = "Extractor"
+ private const val LOCAL_TIER = "local"
+ private const val REMOTE_TIER = "pipepipe.dev"
+ 
++internal actual val mediaChecksUrl: Boolean = true
++
++// The decoder registration is process-wide. In particular a waveform or preload cannot
++// clear another player's decoder between registration and extraction.
++private val decoderLock = Mutex()
++
++private fun Throwable.propagateTerminalFailure() {
++    if (this is Error || this is CancellationException || this is InterruptedException) throw this
++    if (Thread.currentThread().isInterrupted) throw InterruptedException()
++    if (generateSequence(this) { it.cause }.take(12).any {
++            it is RateLimited || it is dev.maxrave.pipepipe.extractor.exceptions.ReCaptchaException ||
++                it is org.schabi.newpipe.extractor.exceptions.ReCaptchaException
++        }
++    ) throw RateLimited()
++}
++
+ actual class Extractor {
+     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
+     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
+@@ -35,7 +56,19 @@ actual class Extractor {
+         ServiceList.YouTube.tokens = cookie ?: ""
+     }
+ 
+-    actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
++    private suspend fun <T> extract(block: () -> T): T = decoderLock.withLock {
++        runInterruptible(Dispatchers.IO) {
++            try {
++                block()
++            } finally {
++                YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
++            }
++        }
++    }
++
++    actual suspend fun newPipePlayer(videoId: String): List<Pair<Int, String>> = extract { resolve(videoId) }
++
++    private fun resolve(videoId: String): List<Pair<Int, String>> {
+         // Three attempts, kept separate on purpose. PipePipe's own local-then-server fallback lives
+         // inside a single StreamInfo call and only fires when the local decoder THROWS — but the
+         // failure that actually happens is a stale player table, where the signature is well-formed
+@@ -65,7 +98,9 @@ actual class Extractor {
+         return braveStreams(videoId)
+     }
+ 
+-    actual fun liveHlsUrl(videoId: String): String? {
++    actual suspend fun liveHlsUrl(videoId: String): String? = extract { resolveLive(videoId) }
++
++    private fun resolveLive(videoId: String): String? {
+         // The same three tiers as newPipePlayer, in the same order and for the same reasons.
+         YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
+         pipePipeLiveHlsUrl(videoId, LOCAL_TIER)?.let { return it }
+@@ -81,7 +116,8 @@ actual class Extractor {
+         runCatching {
+             StreamInfo.getInfo(ServiceList.YouTube, "https://music.youtube.com/watch?v=$videoId").hlsUrl
+         }.onFailure {
+-            Logger.w(TAG, "PipePipe[$tier] live extraction failed for $videoId: ${it.message}")
++            it.propagateTerminalFailure()
++            Logger.w(TAG, "PipePipe[$tier] live extraction failed: ${it.javaClass.simpleName}")
+         }.getOrNull()
+             ?.takeIf { it.isNotEmpty() }
+             ?.also {
+@@ -93,7 +129,8 @@ actual class Extractor {
+         runCatching {
+             BraveStreamInfo.getInfo(BraveServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId").hlsUrl
+         }.onFailure {
+-            Logger.w(TAG, "BravePipe live extraction failed for $videoId: ${it.message}")
++            it.propagateTerminalFailure()
++            Logger.w(TAG, "BravePipe live extraction failed: ${it.javaClass.simpleName}")
+         }.getOrNull()
+             ?.takeIf { it.isNotEmpty() }
+             ?.also {
+@@ -121,8 +158,8 @@ actual class Extractor {
+                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
+                 return null
+             }
+-            if (!pipeResult.headCheckRandomStream()) {
+-                Logger.d(TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
++            if (pipeResult.signatureRejected()) {
++                Logger.d(TAG, "PipePipe[$tier] rejected stream signature")
+                 // A rejected URL is the one symptom of a stale player table: the signature is
+                 // well-formed and still wrong, so nothing threw on the way here. Only the on-device
+                 // table can go stale, so only that tier is worth invalidating.
+@@ -134,7 +171,8 @@ actual class Extractor {
+             Logger.d(TAG, "extract source=PipePipe[$tier] itags=${pipeResult.map { it.first }} for $videoId")
+             return pipeResult
+         } catch (e: Throwable) {
+-            Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
++            e.propagateTerminalFailure()
++            Logger.w(TAG, "PipePipe[$tier] extractor failed: ${e.javaClass.simpleName}")
+             return null
+         }
+     }
+@@ -152,7 +190,8 @@ actual class Extractor {
+                     Logger.d(TAG, "extract source=BravePipe itags=${it.map { pair -> pair.first }} for $videoId")
+                 }
+         }.onFailure {
+-            Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
++            it.propagateTerminalFailure()
++            Logger.w(TAG, "BravePipe extractor failed: ${it.javaClass.simpleName}")
+         }.getOrElse { emptyList() }
+ 
+     actual fun mergeAudioVideoDownload(filePath: String): DownloadProgress {
+@@ -332,4 +371,4 @@ actual class Extractor {
+             return (DownloadProgress.failed("Error"))
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/ExtractorCall.kt b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/ExtractorCall.kt
+new file mode 100644
+index 0000000..ba95c59
+--- /dev/null
++++ b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/ExtractorCall.kt
+@@ -0,0 +1,38 @@
++package com.maxrave.kotlinytmusicscraper.extractor
++
++import okhttp3.Call
++import okhttp3.Callback
++import okhttp3.Response
++import java.io.IOException
++import java.util.concurrent.CompletableFuture
++import java.util.concurrent.ExecutionException
++
++/** Bridge the extractor's blocking contract. Interrupting the waiting thread must also
++ * cancel OkHttp, including a stalled response body. Never transfer an open body to the waiter. */
++internal fun <T> Call.readInterruptibly(decode: (Response) -> T): T {
++    val result = CompletableFuture<T>()
++    if (Thread.currentThread().isInterrupted) throw InterruptedException()
++    enqueue(object : Callback {
++        override fun onFailure(call: Call, e: IOException) {
++            result.completeExceptionally(e)
++        }
++
++        override fun onResponse(call: Call, response: Response) {
++            try {
++                result.complete(response.use(decode))
++            } catch (failure: Throwable) {
++                result.completeExceptionally(failure)
++                if (failure is Error) throw failure
++            }
++        }
++    })
++    return try {
++        result.get()
++    } catch (failure: InterruptedException) {
++        cancel()
++        Thread.currentThread().interrupt()
++        throw failure
++    } catch (failure: ExecutionException) {
++        throw failure.cause ?: failure
++    }
++}
+diff --git a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/NewPipeUtils.kt b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/NewPipeUtils.kt
+index aedf10b..b0ec993 100644
+--- a/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/NewPipeUtils.kt
++++ b/service/kotlinYtmusicScraper/src/androidMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/NewPipeUtils.kt
+@@ -25,18 +25,15 @@ class NewPipeDownloaderImpl(
+         OkHttpClient
+             .Builder()
+             .proxy(proxy)
++            .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+             .build()
+ 
+     @Throws(IOException::class, ReCaptchaException::class)
+     override fun execute(request: Request): Response {
+-        val response = client.newCall(buildOkHttpRequest(request)).execute()
+-
+-        if (response.code == 429) {
+-            response.close()
+-            throw ReCaptchaException("reCaptcha Challenge requested", request.url())
++        return client.newCall(buildOkHttpRequest(request)).readInterruptibly { response ->
++            if (response.code == 429) throw ReCaptchaException("reCaptcha Challenge requested", request.url())
++            response.toNewPipeResponse()
+         }
+-
+-        return response.toNewPipeResponse()
+     }
+ 
+     @Throws(IOException::class, ReCaptchaException::class)
+@@ -68,7 +65,7 @@ class NewPipeDownloaderImpl(
+                             )
+                             return
+                         }
+-                        callback?.onSuccess(response.toNewPipeResponse())
++                        response.use { callback?.onSuccess(it.toNewPipeResponse()) }
+                     } catch (e: Exception) {
+                         callback?.onError(e)
+                     } finally {
+@@ -160,4 +157,4 @@ class NewPipeUtils(
+             e.printStackTrace()
+             null
+         }
+-}
+\ No newline at end of file
++}
+diff --git a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt
+index 9c640bf..ed6dbe7 100644
+--- a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt
++++ b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/YouTube.kt
+@@ -8,6 +8,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
+ import com.maxrave.kotlinytmusicscraper.extension.toListFormat
+ import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
+ import com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf
++import com.maxrave.kotlinytmusicscraper.extractor.mediaChecksUrl
+ import com.maxrave.kotlinytmusicscraper.extractor.orderByAudioTrack
+ import com.maxrave.kotlinytmusicscraper.models.AccountInfo
+ import com.maxrave.kotlinytmusicscraper.models.AlbumItem
+@@ -1545,17 +1546,10 @@ class YouTube {
+                     ?.let { addAll(it) }
+             },
+         )
+-        listUrlSig.forEach {
+-            Logger.d(TAG, "YouTube NewPipe URL $it")
+-        }
+-        val randomUrl = listUrlSig.randomOrNull() ?: return null
+-        if (listUrlSig.isNotEmpty() && !is403Url(randomUrl)) {
+-            Logger.d(TAG, "YouTube NewPipe Found URL $randomUrl")
+-            return decodedSigResponse
+-        } else {
+-            Logger.d(TAG, "YouTube NewPipe No URL Found")
+-            return null
+-        }
++        if (listUrlSig.isEmpty()) return null
++        // Android checks the signature in PipePipe and opens the actual selected range in
++        // Media3. A second random HEAD can reject healthy audio because a video URL failed.
++        return if (mediaChecksUrl || !is403Url(listUrlSig.random())) decodedSigResponse else null
+     }
+ 
+     fun isManifestUrl(url: String): Boolean = url.contains(".m3u8") || url.contains(".mpd") || url.contains("manifest")
+@@ -1769,7 +1763,7 @@ class YouTube {
+                 ),
+                 thumbnails,
+             )
+-        }
++        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+ 
+     suspend fun updateWatchTime(
+         watchtimeUrl: String,
+@@ -2520,4 +2514,4 @@ class YouTube {
+         const val DEFAULT_VISITOR_DATA = "CgtsZG1ySnZiQWtSbyiMjuGSBg%3D%3D"
+ 
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/Ytmusic.kt b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/Ytmusic.kt
+index feee020..d1bbd75 100644
+--- a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/Ytmusic.kt
++++ b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/Ytmusic.kt
+@@ -30,7 +30,7 @@ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
+ import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
+ import com.maxrave.kotlinytmusicscraper.utils.parseCookieString
+ import com.maxrave.kotlinytmusicscraper.utils.sha1
+-import com.maxrave.ktorext.curl.CurlLogger
++import io.ktor.client.plugins.HttpTimeout
+ import com.maxrave.ktorext.encoding.brotli
+ import com.maxrave.ktorext.getEngine
+ import com.maxrave.logger.Logger
+@@ -44,8 +44,7 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+ import io.ktor.client.plugins.contentnegotiation.exclude
+ import io.ktor.client.plugins.defaultRequest
+ import io.ktor.client.plugins.logging.DEFAULT
+-import io.ktor.client.plugins.logging.LogLevel
+-import io.ktor.client.plugins.logging.Logging
++
+ import io.ktor.client.request.HttpRequestBuilder
+ import io.ktor.client.request.accept
+ import io.ktor.client.request.get
+@@ -171,8 +170,11 @@ class Ytmusic {
+     private fun createClient() =
+         HttpClient(getEngine()) {
+             expectSuccess = true
+-            install(CurlLogger) {
+-                logger = { Logger.d(TAG, it) }
++            // Bound the API call across route attempts. Streaming downloads use downloadClient.
++            install(HttpTimeout) {
++                connectTimeoutMillis = 6_000
++                socketTimeoutMillis = 8_000
++                requestTimeoutMillis = 12_000
+             }
+             // Every rejected sign-in on this client lands in the app log in one place. Host and path
+             // only: the query and headers carry the cookie and the account.
+@@ -190,10 +192,7 @@ class Ytmusic {
+                 checkHttpMethod = false
+                 allowHttpsDowngrade = true
+             }
+-            install(Logging) {
+-                logger = io.ktor.client.plugins.logging.Logger.DEFAULT
+-                level = LogLevel.ALL
+-            }
++            // Never log the full request, authentication headers or signed response URLs.
+             install(ContentNegotiation) {
+                 protobuf()
+                 json(
+@@ -276,9 +275,9 @@ class Ytmusic {
+             "SAPISIDHASH ${currentTime}_$sapisidHash"
+         }
+ 
+-    fun getNewPipePlayer(videoId: String): List<Pair<Int, String>> = extractor.newPipePlayer(videoId)
++    suspend fun getNewPipePlayer(videoId: String): List<Pair<Int, String>> = extractor.newPipePlayer(videoId)
+ 
+-    fun getLiveHlsUrl(videoId: String): String? = extractor.liveHlsUrl(videoId)
++    suspend fun getLiveHlsUrl(videoId: String): String? = extractor.liveHlsUrl(videoId)
+ 
+     fun mergeAudioVideoDownload(filePath: String): DownloadProgress = extractor.mergeAudioVideoDownload(filePath)
+ 
+@@ -1393,7 +1392,14 @@ class Ytmusic {
+ 
+     suspend fun is403Url(url: String): Boolean {
+         return try {
+-            return httpClient.head(url).status.value in 400..499
++            httpClient.head(url).status.value in listOf(403, 410)
++        } catch (cancelled: kotlinx.coroutines.CancellationException) {
++            throw cancelled
++        } catch (rejected: ClientRequestException) {
++            rejected.response.status.value in listOf(403, 410)
++        } catch (failure: Exception) {
++            Logger.w(TAG, "HEAD inconclusive: ${failure::class.simpleName}")
++            false
+         } catch (e: Exception) {
+             e.printStackTrace()
+             true
+@@ -1475,4 +1481,4 @@ class Ytmusic {
+ 
+ expect fun getCountry(): String
+ 
+-expect fun getLanguage(): String
+\ No newline at end of file
++expect fun getLanguage(): String
+diff --git a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.kt b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.kt
+index 23f86bb..7941a59 100644
+--- a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.kt
++++ b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.kt
+@@ -3,6 +3,8 @@ package com.maxrave.kotlinytmusicscraper.extractor
+ import com.maxrave.kotlinytmusicscraper.models.SongItem
+ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
+ 
++internal expect val mediaChecksUrl: Boolean
++
+ expect class Extractor() {
+     fun init()
+ 
+@@ -15,7 +17,7 @@ expect class Extractor() {
+         track: SongItem,
+     ): DownloadProgress
+ 
+-    fun newPipePlayer(videoId: String): List<Pair<Int, String>>
++    suspend fun newPipePlayer(videoId: String): List<Pair<Int, String>>
+ 
+     /**
+      * The HLS playlist of a video that is broadcasting live right now, or null when no extractor
+@@ -25,5 +27,5 @@ expect class Extractor() {
+      * and every tier there rejects a result without the regular audio and video itags — which a
+      * live stream never carries, so a perfectly good live extraction looked like a failed one.
+      */
+-    fun liveHlsUrl(videoId: String): String?
+-}
+\ No newline at end of file
++    suspend fun liveHlsUrl(videoId: String): String?
++}
+diff --git a/service/kotlinYtmusicScraper/src/iosMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.ios.kt b/service/kotlinYtmusicScraper/src/iosMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.ios.kt
+index bec00c7..4d495b3 100644
+--- a/service/kotlinYtmusicScraper/src/iosMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.ios.kt
++++ b/service/kotlinYtmusicScraper/src/iosMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.ios.kt
+@@ -3,15 +3,17 @@ package com.maxrave.kotlinytmusicscraper.extractor
+ import com.maxrave.kotlinytmusicscraper.models.SongItem
+ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
+ 
++internal actual val mediaChecksUrl: Boolean = false
++
+ actual class Extractor {
+     actual fun init() {
+     }
+ 
+     actual fun logIn(cookie: String?) {}
+ 
+-    actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> = emptyList()
++    actual suspend fun newPipePlayer(videoId: String): List<Pair<Int, String>> = emptyList()
+ 
+-    actual fun liveHlsUrl(videoId: String): String? = null
++    actual suspend fun liveHlsUrl(videoId: String): String? = null
+ 
+     actual fun mergeAudioVideoDownload(filePath: String): DownloadProgress = DownloadProgress.failed("Not supported on iOS")
+ 
+@@ -19,4 +21,4 @@ actual class Extractor {
+         filePath: String,
+         track: SongItem,
+     ): DownloadProgress = DownloadProgress.failed("Not supported on iOS")
+-}
+\ No newline at end of file
++}
+diff --git a/service/kotlinYtmusicScraper/src/jvmMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.jvm.kt b/service/kotlinYtmusicScraper/src/jvmMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.jvm.kt
+index 34ae04b..56dea81 100644
+--- a/service/kotlinYtmusicScraper/src/jvmMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.jvm.kt
++++ b/service/kotlinYtmusicScraper/src/jvmMain/kotlin/com/maxrave/kotlinytmusicscraper/extractor/Extractor.jvm.kt
+@@ -15,6 +15,8 @@ private const val TAG = "Extractor"
+ private const val LOCAL_TIER = "local"
+ private const val REMOTE_TIER = "pipepipe.dev"
+ 
++internal actual val mediaChecksUrl: Boolean = false
++
+ actual class Extractor {
+     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
+     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
+@@ -30,7 +32,7 @@ actual class Extractor {
+         ServiceList.YouTube.tokens = cookie ?: ""
+     }
+ 
+-    actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
++    actual suspend fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
+         // Three attempts, kept separate on purpose. PipePipe's own local-then-server fallback lives
+         // inside a single StreamInfo call and only fires when the local decoder THROWS — but the
+         // failure that actually happens is a stale player table, where the signature is well-formed
+@@ -60,7 +62,7 @@ actual class Extractor {
+         return braveStreams(videoId)
+     }
+ 
+-    actual fun liveHlsUrl(videoId: String): String? {
++    actual suspend fun liveHlsUrl(videoId: String): String? {
+         // The same three tiers as newPipePlayer, in the same order and for the same reasons.
+         YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
+         pipePipeLiveHlsUrl(videoId, LOCAL_TIER)?.let { return it }
+@@ -163,4 +165,4 @@ actual class Extractor {
+         filePath: String,
+         track: SongItem,
+     ): DownloadProgress = DownloadProgress.AUDIO_DONE
+-}
+\ No newline at end of file
++}
