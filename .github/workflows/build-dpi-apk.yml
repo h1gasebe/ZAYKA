@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   android:
+    if: "!contains(github.event.head_commit.message, '[probes-only]')"
     name: Build installable debug APK
     runs-on: ubuntu-latest
     steps:
@@ -89,6 +90,29 @@ jobs:
           GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -o "$RUNNER_TEMP/spoofdpi" ./cmd/spoofdpi
           file "$RUNNER_TEMP/spoofdpi"
           go version -m "$RUNNER_TEMP/spoofdpi" | head -2
+          go mod verify
+          mkdir -p "$RUNNER_TEMP/arm64-test/licenses"
+          cp "$RUNNER_TEMP/spoofdpi" "$RUNNER_TEMP/arm64-test/"
+          cp LICENSE "$RUNNER_TEMP/arm64-test/"
+          cp internal/dns/addrselect/LICENSE "$RUNNER_TEMP/arm64-test/licenses/addrselect"
+          cp "$(go env GOROOT)/LICENSE" "$RUNNER_TEMP/arm64-test/licenses/go"
+          go version -m "$RUNNER_TEMP/spoofdpi" > "$RUNNER_TEMP/arm64-test/build-info.txt"
+          go list -mod=readonly -m -f '{{.Dir}}' all | while IFS= read -r dir; do
+            test -n "$dir" || continue
+            for notice in "$dir"/LICENSE* "$dir"/COPYING* "$dir"/NOTICE*; do
+              test -f "$notice" || continue
+              name="$(basename "$dir")-$(basename "$notice")"
+              cp "$notice" "$RUNNER_TEMP/arm64-test/licenses/$name"
+            done
+          done
+          sha256sum "$RUNNER_TEMP/arm64-test/spoofdpi"
+      - name: Save standalone ARM64 compile result for isolated device checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: simpmusic-arm64-probe
+          path: ${{ runner.temp }}/arm64-test
+          if-no-files-found: warn
+          retention-days: 1
       - name: Check DPITunnel C++ translation units against the Android sysroot
         if: always()
         continue-on-error: true
