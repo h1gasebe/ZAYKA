@@ -149,6 +149,7 @@ jobs:
           module=core/media/media3
           cat >> "$module/build.gradle.kts" <<'KOTLIN'
 
+          android.testOptions.unitTests.isIncludeAndroidResources = true
           dependencies { testImplementation("org.robolectric:robolectric:4.18.1") }
           tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
               systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
@@ -162,7 +163,7 @@ jobs:
           grep -hE '<testsuite |MEDIA_TEST |<failure ' core/media/media3/build/test-results/testDebugUnitTest/*Test.xml | cut -c1-400
 
   artwork-tests:
-    if: contains(github.event.head_commit.message, '[test-media-open]')
+    if: contains(github.event.head_commit.message, '[test-media-open]') && !contains(github.event.head_commit.message, '[probes-only]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

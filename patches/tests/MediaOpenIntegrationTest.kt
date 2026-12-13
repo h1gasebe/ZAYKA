@@ -1,5 +1,28 @@
 package com.maxrave.media3.service.mediasourcefactory
 
+import android.os.Looper
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.Player
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.maxrave.domain.data.player.GenericMediaItem
+import com.maxrave.domain.data.player.GenericMediaMetadata
+import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.repository.StreamRepository
+import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter
+import com.maxrave.media3.waveform.WaveformReader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.flowOf
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentLinkedQueue
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
@@ -28,7 +51,7 @@ import kotlin.concurrent.thread
 
 /** Real TCP on loopback. No YouTube credentials, live service, device or VPN required. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], manifest = Config.NONE)
+@Config(sdk = [34])
 class MediaOpenIntegrationTest {
     private val policy = LiveStreamAwareLoadErrorHandlingPolicy()
     private val client = OkHttpClient.Builder().retryOnConnectionFailure(false)
@@ -144,6 +167,72 @@ class MediaOpenIntegrationTest {
         assertEquals(-1L, PlaybackNetworkPolicy.retryDelay(refused, null, 1, false))
         assertEquals("LOGIN_REQUIRED", advance.skip(failure(refused), "b", "c"))
         assertNull(advance.skip(failure(refused), "c", "a"))
+    }
+
+    /** Inject only the outgoing EOF. The next source actually fails on ExoPlayer's loader
+     * thread and the unmodified adapter, player listener and Media3 policy must handle it. */
+    @Test fun refusedAutomaticEntryStartsFollowingItem() = runQueue(true, true, 2)
+
+    @Test fun manualSelectionNeverSkips() = runQueue(false, true, 1)
+
+    @Test fun ordinaryNetworkErrorNeverSkips() = runQueue(true, false, 1)
+
+    private inline fun <reified T> stub(crossinline call: (String) -> Any?): T =
+        Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
+            call(method.name)
+        } as T
+
+    private fun runQueue(automatic: Boolean, unavailable: Boolean, expected: Int) {
+        val app = RuntimeEnvironment.getApplication()
+        val settings = stub<DataStoreManager> { getter ->
+            if (getter == "getCrossfadeDuration") flowOf(0) else flowOf("FALSE")
+        }
+        val repository = stub<StreamRepository> { null }
+        val opened = ConcurrentLinkedQueue<String>()
+        val source = ResolvingDataSource.Factory(DataSource.Factory { ByteArrayDataSource(byteArrayOf(0)) }) { spec ->
+            val id = spec.key ?: spec.uri.lastPathSegment
+            opened.add(id.orEmpty())
+            if (id == "second" && unavailable) throw ResolutionFailed(TrackUnavailable("LOGIN_REQUIRED"))
+            throw ResolutionFailed()
+        }
+        val base = DefaultMediaSourceFactory(source).apply { setLoadErrorHandlingPolicy(LiveStreamAwareLoadErrorHandlingPolicy()) }
+        val factory = MergingMediaSourceFactory(base, base, settings, app, stub<Cache> { null })
+        val adapter = CrossfadeExoPlayerAdapter(
+            app, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate), settings,
+            factory, AudioAttributes.DEFAULT, repository, WaveformReader(app, source, repository),
+        )
+        val klass = adapter.javaClass
+        fun field(name: String) = klass.getDeclaredField(name).apply { isAccessible = true }
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            // A speculative open of the third entry must not count as a transition.
+            field("precacheEnabled").setBoolean(adapter, false)
+            listOf("first", "second", "third").forEach { id ->
+                adapter.addMediaItem(GenericMediaItem(id, "https://example.invalid/$id", GenericMediaMetadata.EMPTY, id))
+            }
+            if (automatic) {
+                val player = field("currentPlayer").get(adapter) as ExoPlayer
+                klass.getDeclaredMethod("setupPlayerListenerInternal", ExoPlayer::class.java)
+                    .apply { isAccessible = true }.invoke(adapter, player)
+                (field("activePlayerListener").get(adapter) as Player.Listener)
+                    .onPlaybackStateChanged(Player.STATE_ENDED)
+            } else {
+                adapter.seekTo(1, 0)
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6)
+            while (System.nanoTime() < deadline) {
+                main.idle()
+                if (opened.isNotEmpty() && field("internalState").get(adapter).toString() == "ERROR") break
+                Thread.sleep(10)
+            }
+            println("MEDIA_TEST queue auto=$automatic refusal=$unavailable opened=$opened index=${adapter.currentMediaItemIndex}")
+            assertEquals(expected, adapter.currentMediaItemIndex)
+            assertEquals(if (expected == 2) listOf("second", "third") else listOf("second"), opened.toList())
+            assertEquals("ERROR", field("internalState").get(adapter).toString())
+        } finally {
+            adapter.release()
+            main.idle()
+        }
     }
 
     @Test fun noHeaders() = exercise(null)
