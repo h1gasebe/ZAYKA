@@ -300,8 +300,8 @@ class MediaOpenIntegrationTest {
         val reads = java.util.concurrent.atomic.AtomicInteger()
         val settings = stub<DataStoreManager> { getter ->
             when (getter) {
-                "getCrossfadeDuration" -> flowOf(0)
-                "getWatchVideoInsteadOfPlayingAudio" -> kotlinx.coroutines.flow.flow {
+                "getCrossfadeDuration" -> flowOf<Int>(0)
+                "getWatchVideoInsteadOfPlayingAudio" -> kotlinx.coroutines.flow.flow<String> {
                     reads.incrementAndGet()
                     if (scenario == "slowPrefs") kotlinx.coroutines.delay(80)
                     emit("FALSE")
