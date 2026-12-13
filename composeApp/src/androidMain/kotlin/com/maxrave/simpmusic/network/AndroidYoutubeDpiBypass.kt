@@ -1,8 +1,6 @@
 package com.maxrave.simpmusic.network
 
 import android.content.Context
-import android.content.pm.ApplicationInfo
-import android.os.SystemClock
 import android.util.Log
 import io.github.oviron.libbyedpi.ByeDpi
 import io.github.oviron.libbyedpi.ByeDpiConfig
@@ -69,7 +67,6 @@ class AndroidYoutubeDpiBypass(context: Context) {
                     )
                 }
                 check(port > 0 && ByeDpi.state.value is ByeDpi.State.Running)
-                proxySelector.trial = readDebugTrial()
                 proxySelector.endpoint = Proxy(Proxy.Type.SOCKS, InetSocketAddress(LOOPBACK, port))
                 Logger.i(TAG, "ByeDPI is RUNNING on loopback for YouTube traffic")
                 Log.i(TAG, "YouTube DPI bypass is running on loopback")
@@ -84,7 +81,6 @@ class AndroidYoutubeDpiBypass(context: Context) {
         } else {
             // Stop routing through the proxy before shutting down its listener.
             proxySelector.endpoint = null
-            proxySelector.trial = null
             if (ByeDpi.isLoaded() && ByeDpi.state.value !is ByeDpi.State.Idle) {
                 try {
                     ByeDpi.stop()
@@ -97,34 +93,7 @@ class AndroidYoutubeDpiBypass(context: Context) {
         }
     }
 
-    private data class Trial(val proxy: Proxy, val expiresAt: Long)
-
-    // The isolated Android test build can compare a second local engine on HTTPS
-    // media requests only. No intents, remote endpoints or persistent settings.
-    private fun readDebugTrial(): Trial? {
-        if (appContext.packageName != "com.maxrave.simpmusic.dev.nettest5" ||
-            (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0
-        ) return null
-        val file = java.io.File(appContext.cacheDir, "media-transport-trial")
-        val entry = runCatching {
-            if (!file.isFile || file.length() !in 1L..40L ||
-                System.currentTimeMillis() - file.lastModified() !in 0L..30_000L
-            ) return null
-            file.readText().trim().split(' ')
-        }.getOrNull() ?: return null
-        val port = entry.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1024..65535 } ?: return null
-        val type = when (entry.firstOrNull()) {
-            "HTTP" -> Proxy.Type.HTTP
-            "SOCKS" -> Proxy.Type.SOCKS
-            else -> return null
-        }
-        return Trial(Proxy(type, InetSocketAddress(LOOPBACK, port)), SystemClock.elapsedRealtime() + 60_000L)
-    }
-
     private class YouTubeProxySelector(private val fallback: ProxySelector?) : ProxySelector() {
-        @Volatile
-        var trial: Trial? = null
-
         @Volatile
         var endpoint: Proxy? = null
 
@@ -136,13 +105,6 @@ class AndroidYoutubeDpiBypass(context: Context) {
             }
             if (reportedRoute.compareAndSet(false, true)) {
                 Logger.i(TAG, "Selected local SOCKS5 for media traffic")
-            }
-            val test = trial
-            if (test != null && uri.scheme == "https" && host.endsWith(".googlevideo.com") &&
-                SystemClock.elapsedRealtime() < test.expiresAt
-            ) {
-                Log.d(TAG, "Selected test CDN route ${test.proxy.type()}")
-                return listOf(test.proxy)
             }
             // A second direct route re-enters the same stalled handshake after a proxy failure.
             return listOf(local)
