@@ -314,7 +314,10 @@ class MediaOpenIntegrationTest {
         val opened = ConcurrentLinkedQueue<String>()
         val bSent = java.util.concurrent.atomic.AtomicBoolean()
         val overlapped = java.util.concurrent.atomic.AtomicBoolean()
-        val workers = java.util.concurrent.Executors.newFixedThreadPool(3)
+        // Keep EOF under test control. Robolectric can drain a complete short clip
+        // before the test thread sees READY and automatically leave the selected item.
+        val finish = java.util.concurrent.CountDownLatch(1)
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(5)
         val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
         val peer = thread(isDaemon = true) {
             while (!server.isClosed) {
@@ -332,7 +335,10 @@ class MediaOpenIntegrationTest {
                         socket.getOutputStream().apply {
                             write(("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
                                 "Content-Length: ${wave.size}\r\nConnection: close\r\n\r\n").toByteArray())
-                            write(wave)
+                            write(wave, 0, wave.size - 8192)
+                            flush()
+                            finish.await(12, TimeUnit.SECONDS)
+                            write(wave, wave.size - 8192, 8192)
                             flush()
                         }
                     }
@@ -353,14 +359,14 @@ class MediaOpenIntegrationTest {
             val entry = (field("precachedPlayers").get(adapter) as Map<*, *>)[id] ?: return null
             return entry.javaClass.getDeclaredField("player").apply { isAccessible = true }.get(entry) as ExoPlayer
         }
-        fun until(condition: () -> Boolean) {
+        fun until(phase: String, condition: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
             do {
                 main.idleFor(java.time.Duration.ofMillis(5))
                 if (condition()) return
                 Thread.sleep(5)
             } while (System.nanoTime() < deadline)
-            error("switch $scenario timed out, opened=$opened state=${current().playbackState} index=${adapter.currentMediaItemIndex}")
+            error("switch $scenario $phase timed out, opened=$opened state=${current().playbackState} index=${adapter.currentMediaItemIndex}")
         }
         try {
             val warm = scenario in listOf("ready", "pending", "indexed")
@@ -369,15 +375,15 @@ class MediaOpenIntegrationTest {
                 adapter.addMediaItem(GenericMediaItem(id, "http://127.0.0.1:${server.localPort}/$id", GenericMediaMetadata.EMPTY, id))
             }
             adapter.seekTo(0, 0)
-            until { current().isPlaying }
+            until("start") { current().isPlaying }
             if (warm) {
-                until { opened.contains("b") }
+                until("preload") { opened.contains("b") }
                 if (scenario == "pending") {
                     repeat(30) {
                         main.idleFor(java.time.Duration.ofMillis(5))
                         Thread.sleep(5)
                     }
-                } else until { playerFor("b")?.playbackState == Player.STATE_READY }
+                } else until("prepared") { playerFor("b")?.playbackState == Player.STATE_READY }
             }
             val cached = playerFor("b")
             val beforeReads = reads.get()
@@ -390,19 +396,22 @@ class MediaOpenIntegrationTest {
                 adapter.seekToNext()
                 if (scenario == "double") adapter.seekToNext()
             }
-            until { adapter.currentMediaItemIndex > 0 && current().isPlaying && current().currentMediaItem?.mediaId != "a" }
+            until("switch") { adapter.currentMediaItemIndex > 0 && current().isPlaying && current().currentMediaItem?.mediaId != "a" }
             val ms = (System.nanoTime() - start) / 1000000
             val index = adapter.currentMediaItemIndex
             println("MEDIA_TEST switch name=$scenario trial=$sample ms=$ms index=$index opens=$opened " +
                 "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads}")
             assertTrue(current().isPlaying)
             assertEquals(2000L, current().duration)
+            // The pinned control is measured with the same server and playback assertions.
+            if (System.getenv("SWITCH_CONTROL") == "v8") return
             assertEquals(if (scenario == "double") 2 else 1, index)
             if (warm) assertSame("prepared player replaced", cached, current())
             assertEquals(if (scenario == "double") 0 else 1, opened.count { it == "b" })
             if (scenario == "pending") assertFalse("second preload raced the requested one", overlapped.get())
             if (scenario == "slowPrefs") assertEquals(0, reads.get() - beforeReads)
         } finally {
+            finish.countDown()
             adapter.release()
             server.close()
             peer.join(1000)

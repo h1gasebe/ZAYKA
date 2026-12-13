@@ -162,6 +162,49 @@ jobs:
         run: |
           grep -hE '<testsuite |MEDIA_TEST |<failure ' core/media/media3/build/test-results/testDebugUnitTest/*Test.xml | cut -c1-400
 
+  switch-control:
+    if: contains(github.event.head_commit.message, '[compare-switch]')
+    name: Measure v8 switch control
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v6
+        with:
+          ref: 5fb02618684fffbea11d09609359bd4d391a5f82
+          path: control
+          sparse-checkout: patches
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 21
+          cache: gradle
+      - name: Test progressive playback with real sockets
+        shell: bash
+        run: |
+          test "$(git -C core rev-parse HEAD)" = "2cf99ecc23090f232dc80366fe1349b154dd501d"
+          git -C core apply --check ../control/patches/core-playback.patch
+          git -C core apply ../control/patches/core-playback.patch
+          # JVM test sandbox only. No added dependency or manifest change in the APK.
+          module=core/media/media3
+          cat >> "$module/build.gradle.kts" <<'KOTLIN'
+
+          android.testOptions.unitTests.isIncludeAndroidResources = true
+          dependencies { testImplementation("org.robolectric:robolectric:4.18.1") }
+          tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+              systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+          }
+          KOTLIN
+          cp patches/tests/MediaOpenIntegrationTest.kt "$module/src/test/java/com/maxrave/media3/service/mediasourcefactory/"
+          SWITCH_CONTROL=v8 ./gradlew :media3:testDebugUnitTest --tests '*MediaOpenIntegrationTest.switchOnLoopback' --no-daemon --console=plain
+      - name: Report timings
+        if: always()
+        run: |
+          grep -hE '<testsuite |MEDIA_TEST |<failure ' core/media/media3/build/test-results/testDebugUnitTest/*Test.xml | cut -c1-400
+
   artwork-tests:
     if: contains(github.event.head_commit.message, '[test-artwork]') || (contains(github.event.head_commit.message, '[test-media-open]') && !contains(github.event.head_commit.message, '[probes-only]'))
     runs-on: ubuntu-latest
