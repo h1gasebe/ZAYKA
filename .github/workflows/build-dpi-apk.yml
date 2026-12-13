@@ -180,7 +180,15 @@ jobs:
           test "$(git -C core rev-parse HEAD)" = "2cf99ecc23090f232dc80366fe1349b154dd501d"
           git -C core apply --check ../patches/core-playback.patch
           git -C core apply ../patches/core-playback.patch
-          tests=core/data/src/commonTest/kotlin/com/maxrave/data/mapping
+          # Isolate this JVM fixture in the CI checkout. The pinned upstream
+          # librarysync/SyncSupportTest passes null to a non-null parameter.
+          cat >> core/data/build.gradle.kts <<'KOTLIN'
+
+          kotlin.sourceSets.named("jvmTest") {
+              kotlin.setSrcDirs(listOf("src/artworkTest/kotlin"))
+          }
+          KOTLIN
+          tests=core/data/src/artworkTest/kotlin/com/maxrave/data/mapping
           mkdir -p "$tests"
           cp patches/tests/TrackArtworkMappingTest.kt "$tests/"
           ./gradlew :data:jvmTest --tests '*TrackArtworkMappingTest' :composeApp:jvmTest --tests '*NetworkFirstInterceptorTest' --no-daemon --console=plain
