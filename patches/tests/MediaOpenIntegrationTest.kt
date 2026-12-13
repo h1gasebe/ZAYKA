@@ -286,6 +286,127 @@ class MediaOpenIntegrationTest {
         }
     }
 
+    // Same main dispatcher as Media3ServiceModule. Use the actual ExoPlayer isPlaying
+    // flag, not the adapter's optimistic PLAYING state or a successful HTTP open.
+    @Test fun switchOnLoopback() {
+        for (scenario in listOf("cold", "slowPrefs", "ready", "pending", "double", "indexed")) {
+            repeat(3) { switchTrial(scenario, it) }
+        }
+    }
+
+    private fun switchTrial(scenario: String, sample: Int) {
+        val app = RuntimeEnvironment.getApplication()
+        val main = shadowOf(Looper.getMainLooper())
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val settings = stub<DataStoreManager> { getter ->
+            when (getter) {
+                "getCrossfadeDuration" -> flowOf(0)
+                "getWatchVideoInsteadOfPlayingAudio" -> kotlinx.coroutines.flow.flow {
+                    reads.incrementAndGet()
+                    if (scenario == "slowPrefs") kotlinx.coroutines.delay(80)
+                    emit("FALSE")
+                }
+                else -> flowOf("FALSE")
+            }
+        }
+        val repository = stub<StreamRepository> { null }
+        val wave = pcmWave()
+        val opened = ConcurrentLinkedQueue<String>()
+        val bSent = java.util.concurrent.atomic.AtomicBoolean()
+        val overlapped = java.util.concurrent.atomic.AtomicBoolean()
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(3)
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val peer = thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val request = try { server.accept() } catch (_: java.net.SocketException) { break }
+                workers.submit {
+                    request.use { socket ->
+                        socket.soTimeout = 3000
+                        val input = socket.getInputStream().bufferedReader()
+                        val id = input.readLine()?.substringAfter("GET /")?.substringBefore(" ") ?: return@use
+                        while (!input.readLine().isNullOrEmpty()) Unit
+                        opened.add(id)
+                        if (id == "c" && !bSent.get()) overlapped.set(true)
+                        if (id == "b") Thread.sleep(if (scenario == "pending") 420L else 160L)
+                        if (id == "b") bSent.set(true)
+                        socket.getOutputStream().apply {
+                            write(("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
+                                "Content-Length: ${wave.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                            write(wave)
+                            flush()
+                        }
+                    }
+                }
+            }
+        }
+        val http = client.newBuilder().proxy(java.net.Proxy.NO_PROXY).build()
+        val source = OkHttpDataSource.Factory(http)
+        val base = DefaultMediaSourceFactory(source).apply { setLoadErrorHandlingPolicy(LiveStreamAwareLoadErrorHandlingPolicy()) }
+        val factory = MergingMediaSourceFactory(base, base, settings, app, stub<Cache> { null })
+        val adapter = CrossfadeExoPlayerAdapter(
+            app, CoroutineScope(SupervisorJob() + Dispatchers.Main), settings,
+            factory, AudioAttributes.DEFAULT, repository, WaveformReader(app, source, repository),
+        )
+        fun field(name: String) = adapter.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        fun current() = field("currentPlayer").get(adapter) as ExoPlayer
+        fun playerFor(id: String): ExoPlayer? {
+            val entry = (field("precachedPlayers").get(adapter) as Map<*, *>)[id] ?: return null
+            return entry.javaClass.getDeclaredField("player").apply { isAccessible = true }.get(entry) as ExoPlayer
+        }
+        fun until(condition: () -> Boolean) {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            do {
+                main.idleFor(java.time.Duration.ofMillis(5))
+                if (condition()) return
+                Thread.sleep(5)
+            } while (System.nanoTime() < deadline)
+            error("switch $scenario timed out, opened=$opened state=${current().playbackState} index=${adapter.currentMediaItemIndex}")
+        }
+        try {
+            val warm = scenario in listOf("ready", "pending", "indexed")
+            field("precacheEnabled").setBoolean(adapter, warm)
+            for (id in listOf("a", "b", "c")) {
+                adapter.addMediaItem(GenericMediaItem(id, "http://127.0.0.1:${server.localPort}/$id", GenericMediaMetadata.EMPTY, id))
+            }
+            adapter.seekTo(0, 0)
+            until { current().isPlaying }
+            if (warm) {
+                until { opened.contains("b") }
+                if (scenario == "pending") {
+                    repeat(30) {
+                        main.idleFor(java.time.Duration.ofMillis(5))
+                        Thread.sleep(5)
+                    }
+                } else until { playerFor("b")?.playbackState == Player.STATE_READY }
+            }
+            val cached = playerFor("b")
+            val beforeReads = reads.get()
+            val start = System.nanoTime()
+            if (scenario == "indexed") {
+                adapter.seekTo(1, 0)
+                adapter.prepare()
+                adapter.playWhenReady = true
+            } else {
+                adapter.seekToNext()
+                if (scenario == "double") adapter.seekToNext()
+            }
+            until { adapter.currentMediaItemIndex > 0 && current().isPlaying && current().currentMediaItem?.mediaId != "a" }
+            val ms = (System.nanoTime() - start) / 1000000
+            val index = adapter.currentMediaItemIndex
+            println("MEDIA_TEST switch name=$scenario trial=$sample ms=$ms index=$index opens=$opened " +
+                "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads}")
+            assertTrue(current().isPlaying)
+            assertEquals(2000L, current().duration)
+        } finally {
+            adapter.release()
+            server.close()
+            peer.join(1000)
+            workers.shutdownNow()
+            http.connectionPool.evictAll()
+            main.idle()
+        }
+    }
+
     @Test fun noHeaders() = exercise(null)
     @Test fun partialRange() = exercise(206, 16384)
     @Test fun completeRange() = exercise(206, 32768)
