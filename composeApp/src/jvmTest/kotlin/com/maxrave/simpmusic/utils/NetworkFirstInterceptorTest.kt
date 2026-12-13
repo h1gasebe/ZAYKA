@@ -36,6 +36,43 @@ import kotlin.test.assertSame
 
 class NetworkFirstInterceptorTest {
     @Test
+    fun blankLegacyKeysMustNotShareArtworkBetweenSongs() = withFixture(ttlMillis = DAY_MS) { fixture ->
+        fun request(id: String) = fixture.request.newBuilder()
+            .data(trackArtwork(id, " ")).diskCacheKey(" ").build()
+        fixture.request = request("Ab12_CD-345")
+        assertIs<SuccessResult>(fixture.load())
+        fixture.client.body = "cover:second"
+        fixture.request = request("Xy98_AB-765")
+        val second = assertIs<SuccessResult>(fixture.load())
+        assertEquals("second", assertIs<TestImage>(second.image).label)
+        assertEquals(2, fixture.client.requests.size)
+    }
+
+    @Test
+    fun realJpegBackupDecodesAndSurvivesOfflineReload() = withFixture(ttlMillis = DAY_MS, realDecoder = true) { fixture ->
+        val output = java.io.ByteArrayOutputStream()
+        val cover = java.awt.image.BufferedImage(128, 96, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        for (x in 0 until 128) for (y in 0 until 96) cover.setRGB(x, y, (x shl 16) or (y shl 8) or 63)
+        check(javax.imageio.ImageIO.write(cover, "jpg", output))
+        fixture.client.jpeg = output.toByteArray()
+        fixture.client.failFirst = true
+        fixture.request = fixture.request.newBuilder().size(128, 96)
+            .data(trackArtwork("Ab12_CD-345", "https://lh3.googleusercontent.com/absent"))
+            .build()
+        val initial = assertIs<SuccessResult>(fixture.load())
+        assertEquals(128, initial.image.width)
+        assertEquals(96, initial.image.height)
+        assertEquals(2, fixture.client.requests.size)
+        fixture.loader.memoryCache?.clear()
+        fixture.request = fixture.request.newBuilder().networkCachePolicy(CachePolicy.DISABLED).build()
+        val cached = assertIs<SuccessResult>(fixture.load())
+        assertEquals(DataSource.DISK, cached.dataSource)
+        assertEquals(128, cached.image.width)
+        assertEquals(96, cached.image.height)
+        assertEquals(2, fixture.client.requests.size)
+    }
+
+    @Test
     fun missingAlbumArtUsesIndependentVideoCacheEntry() = withFixture { fixture ->
         val id = "Ab12_CD-345"
         val album = "https://lh3.googleusercontent.com/cover"
@@ -334,9 +371,10 @@ class NetworkFirstInterceptorTest {
 
     private fun withFixture(
         ttlMillis: Long = 0L,
+        realDecoder: Boolean = false,
         block: suspend (Fixture) -> Unit,
     ) = runBlocking {
-        val fixture = Fixture(ttlMillis)
+        val fixture = Fixture(ttlMillis, realDecoder)
         try {
             block(fixture)
         } finally {
@@ -346,7 +384,7 @@ class NetworkFirstInterceptorTest {
         }
     }
 
-    private class Fixture(ttlMillis: Long) {
+    private class Fixture(ttlMillis: Long, realDecoder: Boolean) {
         val directory = Files.createTempDirectory("coil-network-first-test")
         val diskCache = DiskCache.Builder()
             .directory(directory.resolve("cache").toString().toPath())
@@ -374,7 +412,7 @@ class NetworkFirstInterceptorTest {
                         result
                     })
                     add(NetworkFetcher.Factory(networkClient = { client }))
-                    add(Decoder.Factory { result, _, _ ->
+                    if (!realDecoder) add(Decoder.Factory { result, _, _ ->
                         Decoder {
                             val body = result.source.source().readUtf8()
                             if (!body.startsWith("cover:")) throw IOException("Image could not be decoded")
@@ -411,6 +449,7 @@ class NetworkFirstInterceptorTest {
         val requests = mutableListOf<NetworkRequest>()
         var code = 200
         var failFirst = false
+        var jpeg: ByteArray? = null
         var body = "cover:old"
         var failure: Exception? = null
         var cancelAfterDecode = false
@@ -430,8 +469,8 @@ class NetworkFirstInterceptorTest {
                 code = if (failFirst && requests.size == 1) 404 else code,
                 requestMillis = nowMillis,
                 responseMillis = nowMillis,
-                headers = NetworkHeaders.Builder().set("Content-Type", "image/test").build(),
-                body = NetworkResponseBody(Buffer().writeUtf8(body)),
+                headers = NetworkHeaders.Builder().set("Content-Type", if (jpeg == null) "image/test" else "image/jpeg").build(),
+                body = NetworkResponseBody(Buffer().write(jpeg ?: body.encodeToByteArray())),
             )
             try {
                 return block(response)
