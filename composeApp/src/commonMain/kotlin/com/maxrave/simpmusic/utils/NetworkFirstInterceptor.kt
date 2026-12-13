@@ -24,7 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-private data class Cover(val primary: String, val fallback: String?)
+private data class Cover(val primary: String, val fallback: String?, val normalized: Boolean)
 
 private val videoThumbnail = Regex("""https?://i[0-9]?\.ytimg\.com/vi(?:_webp)?/([A-Za-z0-9_-]{11})/.*""")
 private val musicThumbnail = Regex("""https://[a-zA-Z0-9-]+\.(?:googleusercontent\.com|ggpht\.com)/.*""")
@@ -33,7 +33,7 @@ private val musicThumbnail = Regex("""https://[a-zA-Z0-9-]+\.(?:googleuserconten
 internal fun trackArtwork(videoId: String?, url: String?): Any? {
     val primary = songArtwork(videoId, url) ?: return null
     if (musicThumbnail.matches(primary) || videoThumbnail.matches(primary)) {
-        return Cover(primary, songArtwork(videoId)?.takeIf { it != primary })
+        return Cover(primary, songArtwork(videoId)?.takeIf { it != primary }, primary != url)
     }
     return primary
 }
@@ -72,7 +72,9 @@ class NetworkFirstInterceptor(
         val primary = songArtwork(videoId, raw) ?: return loadOne(chain)
         val backup = cover?.fallback ?: songArtwork(videoId)
         val request = original.newBuilder().data(primary).apply {
-            if (primary != raw || original.diskCacheKey?.startsWith("null") == true) {
+            // The caller may still use the old blank, "null" or insecure URL as a cache key.
+            // Never share that entry between different video ids.
+            if (primary != raw || cover?.normalized == true) {
                 diskCacheKey(primary)
                 memoryCacheKey(primary)
             }

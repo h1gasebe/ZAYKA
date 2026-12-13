@@ -1,5 +1,6 @@
 package com.maxrave.simpmusic.ui.screen.other
 
+import com.maxrave.simpmusic.utils.trackArtwork
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -1293,7 +1294,13 @@ fun SuggestItemRow(
                 model =
                     ImageRequest
                         .Builder(LocalPlatformContext.current)
-                        .data(url)
+                        .data(
+                            when (searchResult) {
+                                is SongsResult -> trackArtwork(searchResult.videoId, url)
+                                is VideosResult -> trackArtwork(searchResult.videoId, url)
+                                else -> url
+                            },
+                        )
                         .diskCachePolicy(CachePolicy.ENABLED)
                         .diskCacheKey(url)
                         .crossfade(true)
