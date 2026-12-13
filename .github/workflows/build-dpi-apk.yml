@@ -205,6 +205,7 @@ jobs:
         run: |
           grep -hE '<testsuite |MEDIA_TEST |<failure ' core/media/media3/build/test-results/testDebugUnitTest/*Test.xml | cut -c1-400
       - name: Run branch on the same host and server fixture
+        id: candidate
         shell: bash
         run: |
           git -C core apply --reverse --check ../control/patches/core-playback.patch
@@ -213,7 +214,7 @@ jobs:
           git -C core apply ../patches/core-playback.patch
           ./gradlew :media3:testDebugUnitTest --tests '*MediaOpenIntegrationTest.switchOnLoopback' --no-daemon --console=plain
       - name: Report branch timings
-        if: always()
+        if: always() && steps.candidate.outcome != 'skipped'
         run: |
           grep -hE '<testsuite |MEDIA_TEST |<failure ' core/media/media3/build/test-results/testDebugUnitTest/*Test.xml | cut -c1-400
 

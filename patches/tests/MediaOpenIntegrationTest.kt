@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.flowOf
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowAudioTrack
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.Implementation
 import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentLinkedQueue
 import androidx.media3.common.C
@@ -49,6 +51,33 @@ import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+
+// Only for the 44.1 kHz PCM switch fixture. ShadowAudioTrack normally reports
+// ALL bytes written as already played, even for a paused preload. Bound the head
+// by elapsed playback time without blocking writes on the Media3 playback thread.
+@Implements(android.media.AudioTrack::class)
+class ClockedPcmTrack : ShadowAudioTrack() {
+    @Volatile private var startMs: Long? = null
+
+    @Implementation
+    override fun play() {
+        super.play()
+        if (startMs == null) startMs = android.os.SystemClock.elapsedRealtime()
+    }
+
+    @Implementation
+    override fun getPlaybackHeadPosition(): Int {
+        val start = startMs ?: return 0
+        val frames = (android.os.SystemClock.elapsedRealtime() - start) * 44100 / 1000
+        return minOf(super.getPlaybackHeadPosition(), frames.toInt())
+    }
+
+    @Implementation
+    override fun flush() {
+        startMs = null
+        super.flush()
+    }
+}
 
 /** Real TCP on loopback. No YouTube credentials, live service, device or VPN required. */
 @RunWith(RobolectricTestRunner::class)
@@ -289,6 +318,7 @@ class MediaOpenIntegrationTest {
 
     // Same main dispatcher as Media3ServiceModule. Use the actual ExoPlayer isPlaying
     // flag, not the adapter's optimistic PLAYING state or a successful HTTP open.
+    @Config(shadows = [ClockedPcmTrack::class])
     @Test fun switchOnLoopback() {
         for (scenario in listOf("cold", "slowPrefs", "ready", "pending", "double", "indexed", "shared")) {
             repeat(5) { switchTrial(scenario, it) }
@@ -311,18 +341,13 @@ class MediaOpenIntegrationTest {
             }
         }
         val repository = stub<StreamRepository> { null }
-        // Exceed Media3's progressive loading check interval so preparation can
-        // complete before EOF, even while the server is holding the final bytes.
         val waves = listOf("a", "b", "c").mapIndexed { i, id -> id to pcmWave(30, 512 * (i + 1)) }.toMap()
-        // The JVM shadow normally advances its playback head by every byte written,
-        // with no hardware backpressure. Pace the sink and observe distinct nonzero
-        // samples for each song in addition to the player's isPlaying transition.
+        // Verify distinct PCM samples at the sink for both the outgoing and selected tracks.
         val pcm = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
         val sink = ShadowAudioTrack.OnAudioDataWrittenListener { _, data, _ ->
             if (data.size >= 2) {
                 val value = (data[0].toInt() and 255) or (data[1].toInt() shl 8)
                 pcm.add(kotlin.math.abs(value))
-                java.util.concurrent.locks.LockSupport.parkNanos(minOf(8000000L, data.size * 1000000000L / 88200L))
             }
         }
         val opened = ConcurrentLinkedQueue<String>()
@@ -333,9 +358,6 @@ class MediaOpenIntegrationTest {
         val link = java.util.concurrent.locks.ReentrantLock(true)
         val shared = scenario == "shared"
         val overlapped = java.util.concurrent.atomic.AtomicBoolean()
-        // Keep EOF under test control. Robolectric can drain a complete short clip
-        // before the test thread sees READY and automatically leave the selected item.
-        val finish = java.util.concurrent.CountDownLatch(1)
         val workers = java.util.concurrent.Executors.newFixedThreadPool(5)
         val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
         val peer = thread(isDaemon = true) {
@@ -360,8 +382,8 @@ class MediaOpenIntegrationTest {
                                 "Content-Length: ${wave.size}\r\nConnection: close\r\n\r\n").toByteArray())
                             var offset = 0
                             if (shared && id != "a") {
-                                while (offset < wave.size - 8192 && finish.count != 0L) {
-                                    val bytes = minOf(8192, wave.size - 8192 - offset)
+                                while (offset < wave.size) {
+                                    val bytes = minOf(8192, wave.size - offset)
                                     link.lockInterruptibly()
                                     try {
                                         Thread.sleep(10)
@@ -373,11 +395,8 @@ class MediaOpenIntegrationTest {
                                     }
                                 }
                             } else {
-                                write(wave, 0, wave.size - 8192)
+                                write(wave)
                             }
-                            flush()
-                            finish.await(12, TimeUnit.SECONDS)
-                            write(wave, wave.size - 8192, 8192)
                             flush()
                         }
                     }
@@ -457,7 +476,6 @@ class MediaOpenIntegrationTest {
             if (warm) until("following prefetch") { opened.contains("c") }
         } finally {
             ShadowAudioTrack.removeAudioDataListener(sink)
-            finish.countDown()
             adapter.release()
             server.close()
             peer.join(1000)
