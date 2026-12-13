@@ -1,5 +1,6 @@
 package com.maxrave.simpmusic.utils
 
+import com.maxrave.domain.extension.songArtwork
 import com.maxrave.simpmusic.extension.currentTimeMillisNow
 import com.maxrave.simpmusic.extension.randomUuidString
 import coil3.ImageLoader
@@ -22,6 +23,20 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+private data class Cover(val primary: String, val fallback: String?)
+
+private val videoThumbnail = Regex("""https?://i[0-9]?\.ytimg\.com/vi(?:_webp)?/([A-Za-z0-9_-]{11})/.*""")
+private val musicThumbnail = Regex("""https://[a-zA-Z0-9-]+\.(?:googleusercontent\.com|ggpht\.com)/.*""")
+
+// Keep the id next to this request. A global URL-to-id map aliases different songs on one album.
+internal fun trackArtwork(videoId: String?, url: String?): Any? {
+    val primary = songArtwork(videoId, url) ?: return null
+    if (musicThumbnail.matches(primary) || videoThumbnail.matches(primary)) {
+        return Cover(primary, songArtwork(videoId)?.takeIf { it != primary })
+    }
+    return primary
+}
 
 /**
  * HTTP(S) images use cache for 24 hours, then try the network with stale-cache fallback.
@@ -49,6 +64,31 @@ class NetworkFirstInterceptor(
     private val registryMutex = Mutex()
 
     override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
+        val original = chain.request
+        val cover = original.data as? Cover
+        val raw = cover?.primary ?: (original.data as? String) ?: return loadOne(chain)
+        val videoId = videoThumbnail.matchEntire(raw)?.groupValues?.get(1)
+        if (cover == null && videoId == null) return loadOne(chain)
+        val primary = songArtwork(videoId, raw) ?: return loadOne(chain)
+        val backup = cover?.fallback ?: songArtwork(videoId)
+        val request = original.newBuilder().data(primary).apply {
+            if (primary != raw || original.diskCacheKey?.startsWith("null") == true) {
+                diskCacheKey(primary)
+                memoryCacheKey(primary)
+            }
+        }.build()
+        val result = loadOne(chain.withRequest(request))
+        if (result !is ErrorResult || backup == null || backup == primary) return result
+
+        // Stale data wins over a network retry. Release the primary lock before acquiring another.
+        if (result.throwable is CancellationException) throw result.throwable
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val retry = request.newBuilder().data(backup).diskCacheKey(backup).memoryCacheKey(backup).build()
+        val alternate = loadOne(chain.withRequest(retry))
+        return if (alternate is SuccessResult) alternate else result
+    }
+
+    private suspend fun loadOne(chain: Interceptor.Chain): ImageResult {
         val request = chain.request
         val url = request.data.toString()
         if ((!url.startsWith("https://", ignoreCase = true) && !url.startsWith("http://", ignoreCase = true)) ||

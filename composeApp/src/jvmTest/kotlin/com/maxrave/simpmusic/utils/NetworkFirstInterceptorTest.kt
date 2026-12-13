@@ -36,6 +36,47 @@ import kotlin.test.assertSame
 
 class NetworkFirstInterceptorTest {
     @Test
+    fun missingAlbumArtUsesIndependentVideoCacheEntry() = withFixture { fixture ->
+        val id = "Ab12_CD-345"
+        val album = "https://lh3.googleusercontent.com/cover"
+        val fallback = "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+        fixture.client.failFirst = true
+        fixture.request = fixture.request.newBuilder().data(trackArtwork(id, album)).diskCacheKey(album).build()
+        assertIs<SuccessResult>(fixture.load())
+        assertEquals(listOf(album, fallback), fixture.client.requests.map { it.url.toString() })
+        assertEquals(null, fixture.diskBody(album))
+        assertEquals("cover:old", fixture.diskBody(fallback))
+        fixture.client.body = "cover:real"
+        val recovered = assertIs<SuccessResult>(fixture.load())
+        assertEquals("real", assertIs<TestImage>(recovered.image).label)
+    }
+
+    @Test
+    fun noThumbnailAndBrokenMaxresUseHqExactlyOnce() = withFixture { fixture ->
+        val id = "Ab12_CD-345"
+        val fallback = "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+        fixture.request = fixture.request.newBuilder().data(trackArtwork(id, null)).build()
+        assertIs<SuccessResult>(fixture.load())
+        assertEquals(fallback, fixture.client.requests.single().url.toString())
+        fixture.request = fixture.request.newBuilder().data(fallback.replace("hqdefault", "maxresdefault")).build()
+        fixture.client.code = 404
+        assertIs<SuccessResult>(fixture.load())
+        assertEquals(2, fixture.client.requests.size)
+    }
+
+    @Test
+    fun noCrossHostRetryForUnrelatedOrOfflineRequests() = withFixture { fixture ->
+        fixture.client.code = 404
+        fixture.request = fixture.request.newBuilder().data(trackArtwork("Ab12_CD-345", URL)).build()
+        assertIs<ErrorResult>(fixture.load())
+        fixture.request = fixture.request.newBuilder()
+            .data(trackArtwork("Ab12_CD-345", "https://lh3.googleusercontent.com/cover"))
+            .networkCachePolicy(CachePolicy.DISABLED).build()
+        assertIs<ErrorResult>(fixture.load())
+        assertEquals(1, fixture.client.requests.size)
+    }
+
+    @Test
     fun memoryHitWithin24HoursDoesNotCallTheNetwork() = withFixture(ttlMillis = DAY_MS) { fixture ->
         fixture.prime()
         fixture.client.nowMillis += DAY_MS - 1
@@ -357,6 +398,7 @@ class NetworkFirstInterceptorTest {
     private class TestNetworkClient : NetworkClient {
         val requests = mutableListOf<NetworkRequest>()
         var code = 200
+        var failFirst = false
         var body = "cover:old"
         var failure: Exception? = null
         var cancelAfterDecode = false
@@ -373,7 +415,7 @@ class NetworkFirstInterceptorTest {
             requests += request
             failure?.let { throw it }
             val response = NetworkResponse(
-                code = code,
+                code = if (failFirst && requests.size == 1) 404 else code,
                 requestMillis = nowMillis,
                 responseMillis = nowMillis,
                 headers = NetworkHeaders.Builder().set("Content-Type", "image/test").build(),

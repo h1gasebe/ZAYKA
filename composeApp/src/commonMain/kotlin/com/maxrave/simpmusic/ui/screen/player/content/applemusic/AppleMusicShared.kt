@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.screen.player.content.applemusic
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
@@ -421,7 +423,7 @@ internal fun AppleMusicCompactHeader(
             model =
                 ImageRequest
                     .Builder(LocalPlatformContext.current)
-                    .data(state.screenData.thumbnailURL)
+                    .data(trackArtwork(state.videoId, state.screenData.thumbnailURL))
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .diskCacheKey(state.screenData.thumbnailURL)
                     .crossfade(300)

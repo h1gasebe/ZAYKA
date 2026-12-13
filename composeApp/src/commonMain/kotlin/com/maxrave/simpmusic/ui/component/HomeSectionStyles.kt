@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.component
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -126,7 +128,7 @@ fun HomeDiscoverSection(
                         model =
                             ImageRequest
                                 .Builder(LocalPlatformContext.current)
-                                .data(song.thumbnails.lastOrNull()?.url)
+                                .data(trackArtwork(song.videoId, song.thumbnails.lastOrNull()?.url))
                                 .diskCachePolicy(CachePolicy.ENABLED)
                                 .diskCacheKey(song.thumbnails.lastOrNull()?.url)
                                 .crossfade(550)

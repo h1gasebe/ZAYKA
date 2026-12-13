@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.component
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
@@ -285,7 +287,7 @@ fun SongFullWidthItems(
                                 model =
                                     ImageRequest
                                         .Builder(LocalPlatformContext.current)
-                                        .data(thumb)
+                                        .data(trackArtwork(track?.videoId ?: songEntity?.videoId, thumb))
                                         .diskCachePolicy(CachePolicy.ENABLED)
                                         .diskCacheKey(thumb)
                                         .crossfade(true)
@@ -447,7 +449,7 @@ fun SuggestItems(
                             model =
                                 ImageRequest
                                     .Builder(LocalPlatformContext.current)
-                                    .data(thumb)
+                                    .data(trackArtwork(track.videoId, thumb))
                                     .diskCachePolicy(CachePolicy.ENABLED)
                                     .diskCacheKey(thumb)
                                     .crossfade(true)

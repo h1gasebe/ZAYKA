@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.screen.player.content
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
@@ -838,7 +840,7 @@ private fun SoundCloudArtwork(
         val request =
             ImageRequest
                 .Builder(LocalPlatformContext.current)
-                .data(artworkUrl)
+                .data(trackArtwork(if (isCurrentPage) state.videoId else page?.let { state.artworkQueue.getOrNull(it)?.videoId }, artworkUrl))
                 .diskCachePolicy(CachePolicy.ENABLED)
                 .diskCacheKey(artworkUrl + "BIGGER")
                 .crossfade(550)

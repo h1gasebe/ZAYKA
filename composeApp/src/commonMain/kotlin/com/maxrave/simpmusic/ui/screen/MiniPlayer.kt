@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.screen
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -422,7 +424,7 @@ fun MiniPlayer(
                                     model =
                                         ImageRequest
                                             .Builder(LocalPlatformContext.current)
-                                            .data(songEntity?.thumbnails)
+                                            .data(trackArtwork(songEntity?.videoId, songEntity?.thumbnails))
                                             .crossfade(550)
                                             .build(),
                                     placeholder = rememberHolderPainter(),
@@ -777,7 +779,7 @@ fun MiniPlayer(
                                 model =
                                     ImageRequest
                                         .Builder(LocalPlatformContext.current)
-                                        .data(songEntity?.thumbnails)
+                                        .data(trackArtwork(songEntity?.videoId, songEntity?.thumbnails))
                                         .crossfade(550)
                                         .build(),
                                 placeholder = rememberHolderPainter(),

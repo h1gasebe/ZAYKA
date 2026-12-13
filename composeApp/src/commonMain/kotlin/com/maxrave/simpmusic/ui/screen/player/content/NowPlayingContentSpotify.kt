@@ -2,6 +2,8 @@
 
 package com.maxrave.simpmusic.ui.screen.player.content
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.Animatable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -565,7 +567,7 @@ fun NowPlayingContentSpotify(
                                                 model =
                                                     ImageRequest
                                                         .Builder(LocalPlatformContext.current)
-                                                        .data(artworkUrl)
+                                                        .data(trackArtwork(state.videoId, artworkUrl))
                                                         .diskCachePolicy(CachePolicy.ENABLED)
                                                         .diskCacheKey(artworkUrl + "BIGGER")
                                                         .crossfade(550)
@@ -789,7 +791,7 @@ fun NowPlayingContentSpotify(
                                                 model =
                                                     ImageRequest
                                                         .Builder(LocalPlatformContext.current)
-                                                        .data(staticThumb)
+                                                        .data(trackArtwork(pageTrack.videoId, staticThumb))
                                                         .diskCachePolicy(CachePolicy.ENABLED)
                                                         .diskCacheKey(staticThumb)
                                                         .crossfade(300)
@@ -1836,7 +1838,7 @@ internal fun NowPlayingTrackInfoRow(
                 model =
                     ImageRequest
                         .Builder(LocalPlatformContext.current)
-                        .data(state.screenData.thumbnailURL)
+                        .data(trackArtwork(state.videoId, state.screenData.thumbnailURL))
                         .diskCachePolicy(CachePolicy.ENABLED)
                         .diskCacheKey(state.screenData.thumbnailURL + "BIGGER")
                         .crossfade(true)

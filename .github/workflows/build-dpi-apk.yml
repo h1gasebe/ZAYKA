@@ -64,7 +64,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: simpmusic-network-v7-arm64
+          name: simpmusic-network-v8-arm64
           path: androidApp/build/outputs/apk/debug/*arm64-v8a*.apk
           if-no-files-found: error
           retention-days: 14
@@ -160,3 +160,27 @@ jobs:
         if: always()
         run: |
           grep -hE '<testsuite |MEDIA_TEST |<failure ' core/media/media3/build/test-results/testDebugUnitTest/*Test.xml | cut -c1-400
+
+  artwork-tests:
+    if: contains(github.event.head_commit.message, '[test-media-open]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 21
+          cache: gradle
+      - name: Test Coil artwork cache and fallback
+        run: |
+          test "$(git -C core rev-parse HEAD)" = "2cf99ecc23090f232dc80366fe1349b154dd501d"
+          git -C core apply --check ../patches/core-playback.patch
+          git -C core apply ../patches/core-playback.patch
+          ./gradlew :composeApp:jvmTest --tests '*NetworkFirstInterceptorTest' --no-daemon --console=plain
+      - name: Report artwork tests
+        if: always()
+        run: |
+          grep -hE '<testsuite |<failure ' composeApp/build/test-results/jvmTest/*NetworkFirstInterceptorTest.xml | cut -c1-400

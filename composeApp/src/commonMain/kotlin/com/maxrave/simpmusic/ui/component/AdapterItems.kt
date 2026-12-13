@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.component
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -899,7 +901,7 @@ fun QuickPicksItem(
                 model =
                     ImageRequest
                         .Builder(LocalPlatformContext.current)
-                        .data(data.thumbnails.lastOrNull()?.url)
+                        .data(trackArtwork(data.videoId, data.thumbnails.lastOrNull()?.url))
                         .crossfade(550)
                         .diskCacheKey(data.thumbnails.lastOrNull()?.url)
                         .diskCachePolicy(CachePolicy.ENABLED)
@@ -1019,20 +1021,13 @@ fun HomeItemSong(
                     .padding(start = cardSidePadding, top = 10.dp, end = cardSidePadding, bottom = 6.dp)
                     .heightIn(min = if (compactCards) 160.dp + cardTextBlockFloor() else 230.dp),
         ) {
-            val thumb =
-                data.thumbnails.lastOrNull()?.url?.let {
-                    if (it.contains("w120")) {
-                        Regex("([wh])120").replace(it, "$1544")
-                    } else {
-                        it
-                    }
-                }
+            val thumb = data.thumbnails.lastOrNull()?.url
             Box(Modifier.align(Alignment.CenterHorizontally)) {
                 AsyncImage(
                     model =
                         ImageRequest
                             .Builder(LocalPlatformContext.current)
-                            .data(thumb)
+                            .data(trackArtwork(data.videoId, thumb))
                             .diskCachePolicy(CachePolicy.ENABLED)
                             .diskCacheKey(thumb)
                             .crossfade(550)
@@ -1136,7 +1131,7 @@ fun HomeItemVideo(
                     model =
                         ImageRequest
                             .Builder(LocalPlatformContext.current)
-                            .data(thumb)
+                            .data(trackArtwork(data.videoId, thumb))
                             .diskCachePolicy(CachePolicy.ENABLED)
                             .diskCacheKey(thumb)
                             .crossfade(550)
@@ -1371,7 +1366,7 @@ fun ItemVideoChart(
                 model =
                     ImageRequest
                         .Builder(LocalPlatformContext.current)
-                        .data(thumb)
+                        .data(trackArtwork(data.videoId, thumb))
                         .diskCachePolicy(CachePolicy.ENABLED)
                         .diskCacheKey(thumb)
                         .crossfade(550)
@@ -1592,7 +1587,7 @@ fun ItemTrackChart(
                 model =
                     ImageRequest
                         .Builder(LocalPlatformContext.current)
-                        .data(thumb)
+                        .data(trackArtwork(data.videoId, thumb))
                         .diskCachePolicy(CachePolicy.ENABLED)
                         .diskCacheKey(thumb)
                         .crossfade(550)

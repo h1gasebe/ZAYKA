@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.screen.player.content
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
@@ -734,7 +736,7 @@ private fun AppleMusicMainView(
                                     model =
                                         ImageRequest
                                             .Builder(LocalPlatformContext.current)
-                                            .data(state.screenData.thumbnailURL)
+                                            .data(trackArtwork(state.videoId, state.screenData.thumbnailURL))
                                             .diskCachePolicy(CachePolicy.ENABLED)
                                             .diskCacheKey(state.screenData.thumbnailURL)
                                             .crossfade(300)
@@ -845,7 +847,7 @@ internal fun BoxScope.AppleMusicArtworkBackdrop(
             model =
                 ImageRequest
                     .Builder(LocalPlatformContext.current)
-                    .data(backdropUrl)
+                    .data(trackArtwork(state.videoId, backdropUrl))
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .diskCacheKey(backdropUrl + "BIGGER")
                     .build(),
@@ -981,7 +983,7 @@ private fun AppleMusicArtworkPage(
             val coverRequest =
                 ImageRequest
                     .Builder(LocalPlatformContext.current)
-                    .data(artworkUrl)
+                    .data(trackArtwork(state.videoId, artworkUrl))
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .diskCacheKey(artworkUrl + "BIGGER")
                     .crossfade(550)
@@ -1227,7 +1229,7 @@ private fun AppleMusicArtworkPage(
             val thumbRequest =
                 ImageRequest
                     .Builder(LocalPlatformContext.current)
-                    .data(staticThumb)
+                    .data(trackArtwork(pageTrack.videoId, staticThumb))
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .diskCacheKey(staticThumb)
                     .crossfade(300)

@@ -1,5 +1,7 @@
 package com.maxrave.simpmusic.ui.screen.player.content
 
+import com.maxrave.simpmusic.utils.trackArtwork
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
@@ -326,7 +328,7 @@ internal fun ExpressiveArtworkCardPage(
                         model =
                             ImageRequest
                                 .Builder(LocalPlatformContext.current)
-                                .data(artworkUrl)
+                                .data(trackArtwork(state.videoId, artworkUrl))
                                 .diskCachePolicy(CachePolicy.ENABLED)
                                 .diskCacheKey(artworkUrl + "BIGGER")
                                 .crossfade(550)
@@ -526,7 +528,7 @@ internal fun ExpressiveArtworkCardPage(
                         model =
                             ImageRequest
                                 .Builder(LocalPlatformContext.current)
-                                .data(staticThumb)
+                                .data(trackArtwork(pageTrack.videoId, staticThumb))
                                 .diskCachePolicy(CachePolicy.ENABLED)
                                 .diskCacheKey(staticThumb)
                                 .crossfade(300)
