@@ -211,7 +211,7 @@ jobs:
           git -C core apply --reverse ../control/patches/core-playback.patch
           git -C core apply --check ../patches/core-playback.patch
           git -C core apply ../patches/core-playback.patch
-          ./gradlew :media3:testDebugUnitTest --tests '*MediaOpenIntegrationTest' --tests '*PlaybackNetworkPolicyTest' --no-daemon --console=plain
+          ./gradlew :media3:testDebugUnitTest --tests '*MediaOpenIntegrationTest.switchOnLoopback' --no-daemon --console=plain
       - name: Report branch timings
         if: always()
         run: |

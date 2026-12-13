@@ -21,6 +21,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.flowOf
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowAudioTrack
 import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentLinkedQueue
 import androidx.media3.common.C
@@ -179,7 +180,7 @@ class MediaOpenIntegrationTest {
 
     @Test fun availablePcmAfterRefusalReachesPlayback() = runQueue(true, true, 2, playable = true)
 
-    private fun pcmWave(seconds: Int = 2): ByteArray {
+    private fun pcmWave(seconds: Int = 2, level: Int = 512): ByteArray {
         val rate = 44100
         val samples = rate * seconds
         val size = samples * 2
@@ -196,7 +197,7 @@ class MediaOpenIntegrationTest {
             putShort(16)
             put("data".toByteArray())
             putInt(size)
-            repeat(samples) { putShort((if (it % 100 < 50) 512 else -512).toShort()) }
+            repeat(samples) { putShort((if (it % 100 < 50) level else -level).toShort()) }
         }.array()
     }
 
@@ -312,12 +313,23 @@ class MediaOpenIntegrationTest {
         val repository = stub<StreamRepository> { null }
         // Exceed Media3's progressive loading check interval so preparation can
         // complete before EOF, even while the server is holding the final bytes.
-        val wave = pcmWave(30)
+        val waves = listOf("a", "b", "c").mapIndexed { i, id -> id to pcmWave(30, 512 * (i + 1)) }.toMap()
+        // The JVM shadow normally advances its playback head by every byte written,
+        // with no hardware backpressure. Pace the sink and observe distinct nonzero
+        // samples for each song in addition to the player's isPlaying transition.
+        val pcm = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+        val sink = ShadowAudioTrack.OnAudioDataWrittenListener { _, data, _ ->
+            if (data.size >= 2) {
+                val value = (data[0].toInt() and 255) or (data[1].toInt() shl 8)
+                pcm.add(kotlin.math.abs(value))
+                java.util.concurrent.locks.LockSupport.parkNanos(minOf(8000000L, data.size * 1000000000L / 88200L))
+            }
+        }
         val opened = ConcurrentLinkedQueue<String>()
         val bOpen = java.util.concurrent.atomic.AtomicLong()
         val bSent = java.util.concurrent.atomic.AtomicBoolean()
         // One paced link for both upcoming streams. Each active sender gets one
-        // 32 KiB block per turn. The outgoing A stream is already buffered.
+        // 8 KiB block per turn. The outgoing A stream is already buffered.
         val link = java.util.concurrent.locks.ReentrantLock(true)
         val shared = scenario == "shared"
         val overlapped = java.util.concurrent.atomic.AtomicBoolean()
@@ -335,12 +347,13 @@ class MediaOpenIntegrationTest {
                         val input = socket.getInputStream().bufferedReader()
                         val id = input.readLine()?.substringAfter("GET /")?.substringBefore(" ") ?: return@use
                         while (!input.readLine().isNullOrEmpty()) Unit
+                        val wave = waves.getValue(id)
                         if (id == "b") bOpen.compareAndSet(0L, System.nanoTime())
                         opened.add(id)
                         if (id == "c" && !bSent.get()) overlapped.set(true)
-                        if (id == "b" && !shared) {
+                        if (id == "b" || (id == "c" && shared)) {
                             Thread.sleep(if (scenario == "pending") 420L else 160L)
-                            bSent.set(true)
+                            if (id == "b") bSent.set(true)
                         }
                         socket.getOutputStream().apply {
                             write(("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
@@ -348,14 +361,13 @@ class MediaOpenIntegrationTest {
                             var offset = 0
                             if (shared && id != "a") {
                                 while (offset < wave.size - 8192 && finish.count != 0L) {
-                                    val bytes = minOf(32768, wave.size - 8192 - offset)
+                                    val bytes = minOf(8192, wave.size - 8192 - offset)
                                     link.lockInterruptibly()
                                     try {
-                                        Thread.sleep(15)
+                                        Thread.sleep(10)
                                         write(wave, offset, bytes)
                                         flush()
                                         offset += bytes
-                                        if (id == "b" && offset >= 1048576) bSent.set(true)
                                     } finally {
                                         link.unlock()
                                     }
@@ -393,16 +405,17 @@ class MediaOpenIntegrationTest {
                 if (condition()) return
                 Thread.sleep(5)
             } while (System.nanoTime() < deadline)
-            error("switch $scenario $phase timed out, opened=$opened state=${current().playbackState} index=${adapter.currentMediaItemIndex}")
+            error("switch $scenario $phase timed out, opened=$opened pcm=${pcm.take(8)} pos=${current().currentPosition} buffered=${current().bufferedPosition} state=${current().playbackState} index=${adapter.currentMediaItemIndex}")
         }
         try {
+            ShadowAudioTrack.addAudioDataListener(sink)
             val warm = scenario in listOf("ready", "pending", "indexed", "shared")
             field("precacheEnabled").setBoolean(adapter, warm)
             for (id in listOf("a", "b", "c")) {
                 adapter.addMediaItem(GenericMediaItem(id, "http://127.0.0.1:${server.localPort}/$id", GenericMediaMetadata.EMPTY, id))
             }
             adapter.seekTo(0, 0)
-            until("start") { current().isPlaying }
+            until("start") { current().isPlaying && 512 in pcm }
             if (warm) {
                 until("preload") { opened.contains("b") }
                 if (scenario == "pending" || shared) {
@@ -428,8 +441,9 @@ class MediaOpenIntegrationTest {
             until("switch") { adapter.currentMediaItemIndex > 0 && current().isPlaying && current().currentMediaItem?.mediaId != "a" }
             val ms = (System.nanoTime() - start) / 1000000
             val index = adapter.currentMediaItemIndex
+            until("incoming PCM") { (index + 1) * 512 in pcm }
             println("MEDIA_TEST switch name=$scenario trial=$sample ms=$ms index=$index opens=$opened " +
-                "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads} leadMs=$leadMs")
+                "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads} leadMs=$leadMs pcmLevel=${(index + 1) * 512}")
             assertTrue(current().isPlaying)
             assertEquals(listOf("a", "b", "c")[index], current().currentMediaItem?.mediaId)
             assertEquals(30000L, current().duration)
@@ -438,10 +452,11 @@ class MediaOpenIntegrationTest {
             assertEquals(if (scenario == "double") 2 else 1, index)
             if (warm) assertSame("prepared player replaced", cached, current())
             assertEquals(if (scenario == "double") 0 else 1, opened.count { it == "b" })
-            if (scenario == "pending") assertFalse("second preload raced the requested one", overlapped.get())
+            if (scenario == "pending" || shared) assertFalse("second preload raced the requested one", overlapped.get())
             if (scenario == "slowPrefs") assertEquals(0, reads.get() - beforeReads)
             if (warm) until("following prefetch") { opened.contains("c") }
         } finally {
+            ShadowAudioTrack.removeAudioDataListener(sink)
             finish.countDown()
             adapter.release()
             server.close()
