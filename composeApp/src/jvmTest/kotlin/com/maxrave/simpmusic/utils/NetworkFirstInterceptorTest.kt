@@ -46,6 +46,16 @@ class NetworkFirstInterceptorTest {
         val second = assertIs<SuccessResult>(fixture.load())
         assertEquals("second", assertIs<TestImage>(second.image).label)
         assertEquals(2, fixture.client.requests.size)
+
+        fixture.loader.memoryCache?.clear()
+        for ((id, label) in listOf("Ab12_CD-345" to "old", "Xy98_AB-765" to "second")) {
+            fixture.request = request(id).newBuilder().networkCachePolicy(CachePolicy.DISABLED).build()
+            val disk = assertIs<SuccessResult>(fixture.load())
+            assertEquals(DataSource.DISK, disk.dataSource)
+            assertEquals(label, assertIs<TestImage>(disk.image).label)
+        }
+        assertEquals(2, fixture.client.requests.size)
+        assertEquals(null, fixture.diskBody(" "))
     }
 
     @Test
