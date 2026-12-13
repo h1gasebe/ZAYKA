@@ -397,6 +397,11 @@ class MediaOpenIntegrationTest {
                 "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads}")
             assertTrue(current().isPlaying)
             assertEquals(2000L, current().duration)
+            assertEquals(if (scenario == "double") 2 else 1, index)
+            if (warm) assertSame("prepared player replaced", cached, current())
+            assertEquals(if (scenario == "double") 0 else 1, opened.count { it == "b" })
+            if (scenario == "pending") assertFalse("second preload raced the requested one", overlapped.get())
+            if (scenario == "slowPrefs") assertEquals(0, reads.get() - beforeReads)
         } finally {
             adapter.release()
             server.close()
