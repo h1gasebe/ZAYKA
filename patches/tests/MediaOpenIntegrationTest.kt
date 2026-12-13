@@ -179,9 +179,9 @@ class MediaOpenIntegrationTest {
 
     @Test fun availablePcmAfterRefusalReachesPlayback() = runQueue(true, true, 2, playable = true)
 
-    private fun pcmWave(): ByteArray {
+    private fun pcmWave(seconds: Int = 2): ByteArray {
         val rate = 44100
-        val samples = rate * 2
+        val samples = rate * seconds
         val size = samples * 2
         return java.nio.ByteBuffer.allocate(44 + size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray())
@@ -310,7 +310,9 @@ class MediaOpenIntegrationTest {
             }
         }
         val repository = stub<StreamRepository> { null }
-        val wave = pcmWave()
+        // Exceed Media3's progressive loading check interval so preparation can
+        // complete before EOF, even while the server is holding the final bytes.
+        val wave = pcmWave(30)
         val opened = ConcurrentLinkedQueue<String>()
         val bSent = java.util.concurrent.atomic.AtomicBoolean()
         val overlapped = java.util.concurrent.atomic.AtomicBoolean()
@@ -386,6 +388,7 @@ class MediaOpenIntegrationTest {
                 } else until("prepared") { playerFor("b")?.playbackState == Player.STATE_READY }
             }
             val cached = playerFor("b")
+            assertEquals("outgoing item ended before the command", 0, adapter.currentMediaItemIndex)
             val beforeReads = reads.get()
             val start = System.nanoTime()
             if (scenario == "indexed") {
@@ -402,7 +405,8 @@ class MediaOpenIntegrationTest {
             println("MEDIA_TEST switch name=$scenario trial=$sample ms=$ms index=$index opens=$opened " +
                 "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads}")
             assertTrue(current().isPlaying)
-            assertEquals(2000L, current().duration)
+            assertEquals(listOf("a", "b", "c")[index], current().currentMediaItem?.mediaId)
+            assertEquals(30000L, current().duration)
             // The pinned control is measured with the same server and playback assertions.
             if (System.getenv("SWITCH_CONTROL") == "v8") return
             assertEquals(if (scenario == "double") 2 else 1, index)
