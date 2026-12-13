@@ -219,12 +219,24 @@ class MediaOpenIntegrationTest {
             } else {
                 adapter.seekTo(1, 0)
             }
+            fun describe(stage: String) {
+                val player = field("currentPlayer").get(adapter) as ExoPlayer
+                val advance = field("automaticAdvance").get(adapter)
+                val target = advance.javaClass.getDeclaredField("target").apply { isAccessible = true }.get(advance)
+                val error = generateSequence<Throwable>(player.playerError) { it.cause }.take(8)
+                    .joinToString(",") { it.javaClass.simpleName }
+                val mode = field("internalState").get(adapter)
+                println("MEDIA_TEST queue $stage auto=$automatic refusal=$unavailable mode=$mode target=$target " +
+                    "next=${adapter.hasNextMediaItem()} ready=${adapter.playWhenReady} error=$error")
+            }
+            describe("begin")
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6)
             while (System.nanoTime() < deadline) {
                 main.idle()
                 if (opened.isNotEmpty() && field("internalState").get(adapter).toString() == "ERROR") break
                 Thread.sleep(10)
             }
+            describe("end")
             println("MEDIA_TEST queue auto=$automatic refusal=$unavailable opened=$opened index=${adapter.currentMediaItemIndex}")
             assertEquals(expected, adapter.currentMediaItemIndex)
             assertEquals(if (expected == 2) listOf("second", "third") else listOf("second"), opened.toList())
