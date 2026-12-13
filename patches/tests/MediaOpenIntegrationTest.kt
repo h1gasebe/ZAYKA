@@ -177,23 +177,47 @@ class MediaOpenIntegrationTest {
 
     @Test fun ordinaryNetworkErrorNeverSkips() = runQueue(true, false, 1)
 
+    @Test fun availablePcmAfterRefusalReachesPlayback() = runQueue(true, true, 2, playable = true)
+
+    private fun pcmWave(): ByteArray {
+        val rate = 44100
+        val samples = rate * 2
+        val size = samples * 2
+        return java.nio.ByteBuffer.allocate(44 + size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray())
+            putInt(size + 36)
+            put("WAVEfmt ".toByteArray())
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(rate)
+            putInt(rate * 2)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray())
+            putInt(size)
+            repeat(samples) { putShort((if (it % 100 < 50) 512 else -512).toShort()) }
+        }.array()
+    }
+
     private inline fun <reified T> stub(crossinline call: (String) -> Any?): T =
         Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
             call(method.name)
         } as T
 
-    private fun runQueue(automatic: Boolean, unavailable: Boolean, expected: Int) {
+    private fun runQueue(automatic: Boolean, unavailable: Boolean, expected: Int, playable: Boolean = false) {
         val app = RuntimeEnvironment.getApplication()
         val settings = stub<DataStoreManager> { getter ->
             if (getter == "getCrossfadeDuration") flowOf(0) else flowOf("FALSE")
         }
         val repository = stub<StreamRepository> { null }
         val opened = ConcurrentLinkedQueue<String>()
-        val source = ResolvingDataSource.Factory(DataSource.Factory { ByteArrayDataSource(byteArrayOf(0)) }) { spec ->
+        val bytes = if (playable) pcmWave() else byteArrayOf(0)
+        val source = ResolvingDataSource.Factory(DataSource.Factory { ByteArrayDataSource(bytes) }) { spec ->
             val id = spec.key ?: spec.uri.lastPathSegment
             opened.add(id.orEmpty())
             if (id == "second" && unavailable) throw ResolutionFailed(TrackUnavailable("LOGIN_REQUIRED"))
-            throw ResolutionFailed()
+            if (id == "third" && playable) spec else throw ResolutionFailed()
         }
         val base = DefaultMediaSourceFactory(source).apply { setLoadErrorHandlingPolicy(LiveStreamAwareLoadErrorHandlingPolicy()) }
         val factory = MergingMediaSourceFactory(base, base, settings, app, stub<Cache> { null })
@@ -231,13 +255,15 @@ class MediaOpenIntegrationTest {
             }
             describe("begin")
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            fun playing(): Boolean = (field("currentPlayer").get(adapter) as ExoPlayer).isPlaying
             while (System.nanoTime() < deadline) {
                 main.idleFor(java.time.Duration.ofMillis(10))
+                if (playable && adapter.currentMediaItemIndex == 2 && playing()) break
                 if (opened.isNotEmpty() && field("internalState").get(adapter).toString() == "ERROR") break
                 Thread.sleep(10)
             }
             describe("end")
-            if (adapter.currentMediaItemIndex != expected || field("internalState").get(adapter).toString() != "ERROR") {
+            if (adapter.currentMediaItemIndex != expected || (playable && !playing())) {
                 org.robolectric.shadows.ShadowLog.getLogs().takeLast(20).forEach {
                     println("MEDIA_TEST queue log " + it.msg.take(160) + " " + it.throwable?.javaClass?.simpleName)
                 }
@@ -245,7 +271,15 @@ class MediaOpenIntegrationTest {
             println("MEDIA_TEST queue auto=$automatic refusal=$unavailable opened=$opened index=${adapter.currentMediaItemIndex}")
             assertEquals(expected, adapter.currentMediaItemIndex)
             assertEquals(if (expected == 2) listOf("second", "third") else listOf("second"), opened.toList())
-            assertEquals("ERROR", field("internalState").get(adapter).toString())
+            if (playable) {
+                val player = field("currentPlayer").get(adapter) as ExoPlayer
+                println("MEDIA_TEST queue pcm state=${player.playbackState} playing=${player.isPlaying} duration=${player.duration}")
+                assertTrue(player.isPlaying)
+                assertEquals(Player.STATE_READY, player.playbackState)
+                assertEquals(2000L, player.duration)
+            } else {
+                assertEquals("ERROR", field("internalState").get(adapter).toString())
+            }
         } finally {
             adapter.release()
             main.idle()
