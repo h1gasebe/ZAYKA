@@ -251,7 +251,6 @@ fun App(
     LaunchedEffect(intent) {
         val intent = intent ?: return@LaunchedEffect
         val data = intent.data
-        Logger.d("MainActivity", "onCreate: $data")
         if (data != null) {
             // A link that launched the app can get here before NavHost, composed further down, has
             // set its graph, and navigating then throws. Wait here, before any setIntent(null):
@@ -422,7 +421,6 @@ fun App(
                     }
                 }
             } else {
-                Logger.d("MainActivity", "onCreate: $data")
                 when (val path = data.pathSegments.firstOrNull()) {
                     "playlist" -> {
                         data
@@ -476,6 +474,7 @@ fun App(
                             data.host == "youtu.be" -> path
                             else -> null
                         }?.let { videoId ->
+                            viewModel.setIntent(null)
                             viewModel.loadSharedMediaItem(videoId)
                         }
                     }

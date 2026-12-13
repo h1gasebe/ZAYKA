@@ -104,7 +104,7 @@ android {
         }
         debug {
             isMinifyEnabled = false
-            applicationIdSuffix = if (providers.gradleProperty("networkTestBuild").isPresent) ".dev.nettest6" else ".dev"
+            applicationIdSuffix = if (providers.gradleProperty("networkTestBuild").isPresent) ".dev.nettest7" else ".dev"
             versionNameSuffix = "-dev"
         }
     }

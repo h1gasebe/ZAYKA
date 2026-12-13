@@ -114,9 +114,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // A track request is an event. Deliver it even if the previous attempt for this
+    // exact URI failed. Playback owns its own job and needs no navigation graph.
+    private fun dispatchTrack(incoming: Intent, recreated: Boolean = false): Boolean {
+        if (incoming.action != Intent.ACTION_VIEW) return false
+        val id = PlaybackLaunch.trackId(incoming.data) ?: return false
+        if (!recreated && (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            viewModel.setIntent(null)
+            viewModel.loadSharedMediaItem(id)
+        }
+        return true
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         Logger.d("MainActivity", "Received new activity intent")
+        if (dispatchTrack(intent)) return
         viewModel.setIntent(
             GenericIntent(
                 action = intent.action,
@@ -129,7 +142,9 @@ class MainActivity : AppCompatActivity() {
     @ExperimentalFoundationApi
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val launch = PlaybackLaunch.from(intent?.data)
+        val launch = PlaybackLaunch.from(
+            intent?.takeIf { savedInstanceState == null && (it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0 }?.data,
+        )
         loadKoinModules(
             module {
                 single<AppCompatActivity> { this@MainActivity }
@@ -149,7 +164,7 @@ class MainActivity : AppCompatActivity() {
         }
         Logger.d("MainActivity", "onCreate: ")
         val data = (intent?.data ?: intent?.getStringExtra(Intent.EXTRA_TEXT)?.toUri())?.toKmpUriOrNull()
-        if (data != null) {
+        if (data != null && !dispatchTrack(intent, savedInstanceState != null)) {
             viewModel.setIntent(
                 GenericIntent(
                     action = intent.action,

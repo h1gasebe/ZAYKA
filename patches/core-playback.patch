@@ -1,23 +1,24 @@
 diff --git a/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt b/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
-index c9dd5e7..88ed20b 100644
 --- a/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
 +++ b/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
-@@ -121,6 +121,22 @@ import kotlin.math.pow
+@@ -121,6 +121,24 @@ import kotlin.math.pow
  
  private val TAG = "Media3ServiceHandlerImpl"
  
 +/** Only the launch decision is retained, never the incoming URL. */
 +class PlaybackLaunch private constructor(val opensTrack: Boolean) {
 +    companion object {
-+        fun from(uri: android.net.Uri?): PlaybackLaunch {
-+            if (uri == null || uri.scheme != "https") return PlaybackLaunch(false)
++        fun from(uri: android.net.Uri?): PlaybackLaunch = PlaybackLaunch(trackId(uri) != null)
++
++        fun trackId(uri: android.net.Uri?): String? {
++            if (uri == null || uri.scheme != "https") return null
 +            val id = when (uri.host?.lowercase()) {
 +                "youtu.be" -> uri.pathSegments.singleOrNull()
 +                "youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com" ->
 +                    if (uri.path == "/watch") uri.getQueryParameter("v") else null
 +                else -> null
 +            }
-+            return PlaybackLaunch(id != null && id.matches(Regex("[A-Za-z0-9_-]{11}")))
++            return id?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
 +        }
 +    }
 +}
@@ -25,7 +26,7 @@ index c9dd5e7..88ed20b 100644
  internal class MediaServiceHandlerImpl(
      private val dataStoreManager: DataStoreManager,
      private val songRepository: SongRepository,
-@@ -2538,6 +2554,12 @@ internal class MediaServiceHandlerImpl(
+@@ -2538,6 +2556,12 @@ internal class MediaServiceHandlerImpl(
      }
  
      override fun mayBeRestoreQueue() {
@@ -38,7 +39,7 @@ index c9dd5e7..88ed20b 100644
          coroutineScope.launch { restoreSavedQueue(playWhenReady = false) }
      }
  
-@@ -2635,12 +2657,23 @@ internal class MediaServiceHandlerImpl(
+@@ -2635,12 +2659,23 @@ internal class MediaServiceHandlerImpl(
                  } else {
                      savedTracks.toCollection(arrayListOf())
                  }
@@ -63,7 +64,7 @@ index c9dd5e7..88ed20b 100644
                      playlistType = PlaylistType.PLAYLIST,
                      continuation = null,
                  ),
-@@ -2656,7 +2689,7 @@ internal class MediaServiceHandlerImpl(
+@@ -2656,7 +2691,7 @@ internal class MediaServiceHandlerImpl(
              // playing (or start the moment it is primed below), and the queue load can take
              // seconds. load() moves this item to [index] with moveMediaItem, which keeps both the
              // item and its position, so nothing has to seek again afterwards.
@@ -72,7 +73,7 @@ index c9dd5e7..88ed20b 100644
              // From here the track is in the player, so [restoreQueueAndPlay] can start it itself
              // rather than waiting for the load below. Publishing that first and then re-reading
              // the request is what closes the window between the two: a request that arrived
-@@ -2667,9 +2700,12 @@ internal class MediaServiceHandlerImpl(
+@@ -2667,9 +2702,12 @@ internal class MediaServiceHandlerImpl(
              loadPlaylistOrAlbum(index = index)
              loadJob?.join()
              resetCrossfade()
@@ -209,7 +210,6 @@ index 047ee72..b6cf2b2 100644
 \ No newline at end of file
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-index 6cace1d..3fc557f 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 @@ -48,6 +48,7 @@ import com.maxrave.common.Config.MAIN_PLAYER
@@ -252,7 +252,7 @@ index 6cace1d..3fc557f 100644
  
  /**
   * Required repository first initialization
-@@ -266,133 +269,57 @@ private fun provideResolvingDataSourceFactory(
+@@ -266,133 +269,59 @@ private fun provideResolvingDataSourceFactory(
      streamRepository: StreamRepository,
      coroutineScope: CoroutineScope,
  ): DataSource.Factory {
@@ -349,13 +349,15 @@ index 6cace1d..3fc557f 100644
 +                withTimeoutOrNull(PlaybackNetworkPolicy.RESOLVE_MS) {
 +                    val format = streamRepository.getNewFormat(mediaId).lastOrNull()
 +                    val cached = format?.takeIf { it.expiredTime > now() }?.takeUnless {
-+                        !isVideo && dataSpec.position == 0L &&
++                        if (isVideo || dataSpec.position != 0L) return@takeUnless false
++                        val hasBytes = playerCache.getCachedSpans(mediaId).isNotEmpty() ||
++                            downloadCache.getCachedSpans(mediaId).isNotEmpty()
++                        PlaybackNetworkPolicy.refreshStalled(it.audioUrl, dataSpec.position, hasBytes) ||
 +                            PlaybackNetworkPolicy.reselectAudio(
 +                                it.itag,
 +                                QUALITY.itagOf(dataStoreManager.quality.first()),
 +                                dataSpec.position,
-+                                playerCache.getCachedSpans(mediaId).isNotEmpty() ||
-+                                    downloadCache.getCachedSpans(mediaId).isNotEmpty(),
++                                hasBytes,
 +                            )
 +                    }?.let {
 +                        if (isVideo) it.videoUrl else it.audioUrl
@@ -423,7 +425,7 @@ index 6cace1d..3fc557f 100644
      }
  }
  
-@@ -546,7 +473,7 @@ private fun provideCacheDataSource(
+@@ -546,7 +475,7 @@ private fun provideCacheDataSource(
          ).setCacheWriteDataSinkFactory(null)
          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
  
@@ -432,7 +434,7 @@ index 6cace1d..3fc557f 100644
  @UnstableApi
  private fun provideHttpDataSourceFactory(
      context: Context,
-@@ -557,16 +484,15 @@ private fun provideHttpDataSourceFactory(
+@@ -557,16 +486,15 @@ private fun provideHttpDataSourceFactory(
          OkHttpDataSource.Factory(
              OkHttpClient
                  .Builder()
@@ -458,7 +460,7 @@ index 6cace1d..3fc557f 100644
          ),
      )
  
-@@ -648,4 +574,4 @@ fun setServiceActivitySession(
+@@ -648,4 +576,4 @@ fun setServiceActivitySession(
      musicService: IBinder?,
  ) {
      (musicService as? SimpleMediaService.MusicBinder)?.setActivitySession(context, cls)
@@ -767,7 +769,6 @@ index 66aee07..4be37cf 100644
  
      private fun clearPrecacheExceptCurrentInternal() {
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
-index f1d7fbb..a0dbe66 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
 @@ -5,6 +5,7 @@ import androidx.core.net.toUri
@@ -778,7 +779,7 @@ index f1d7fbb..a0dbe66 100644
  import androidx.media3.datasource.ResolvingDataSource
  import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
  import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-@@ -33,15 +34,28 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
+@@ -33,15 +34,31 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
      // take(): a cause chain is not supposed to loop, but nothing stops one from doing so.
      generateSequence(this) { it.cause }.take(8).any { it is LiveStreamDetectedException }
  
@@ -801,6 +802,9 @@ index f1d7fbb..a0dbe66 100644
 +        val event = loadErrorInfo.loadEventInfo
 +        val opening = http?.type == HttpDataSource.HttpDataSourceException.TYPE_OPEN
 +        if (PlaybackNetworkPolicy.spentOpenBudget(opening, event.bytesLoaded, event.loadDurationMs)) {
++            if (http != null && status == null && http.dataSpec.position == 0L &&
++                chain.any { it is java.net.SocketTimeoutException }
++            ) PlaybackNetworkPolicy.rememberStall(http.dataSpec.uri.toString())
 +            return C.TIME_UNSET
 +        }
 +        val delay = PlaybackNetworkPolicy.retryDelay(
@@ -819,7 +823,7 @@ new file mode 100644
 index 0000000..6f2c2b7
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,73 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import java.io.IOException
@@ -847,6 +851,22 @@ index 0000000..6f2c2b7
 +    // A loader may retry a quick network failure, but must not pay the whole idle budget twice.
 +    fun spentOpenBudget(opening: Boolean, loaded: Long, elapsedMs: Long): Boolean =
 +        opening && loaded == 0L && elapsedMs >= READ_MS
++
++    // Drop a stalled address on the next explicit open, never by starting a second
++    // network request in the error callback. Keep only bounded fingerprints in RAM.
++    private val stalled = LinkedHashSet<Int>()
++
++    @Synchronized
++    fun rememberStall(url: String) {
++        val key = url.hashCode()
++        stalled.remove(key)
++        if (stalled.size >= 16) stalled.remove(stalled.first())
++        stalled.add(key)
++    }
++
++    @Synchronized
++    fun refreshStalled(url: String?, position: Long, hasBytes: Boolean): Boolean =
++        position == 0L && !hasBytes && !url.isNullOrEmpty() && stalled.remove(url.hashCode())
 +
 +    fun needsNewUrl(status: Int?): Boolean = status == 403 || status == 410
 +
@@ -882,7 +902,7 @@ new file mode 100644
 index 0000000..fe17ca3
 --- /dev/null
 +++ b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,94 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import org.junit.Assert.assertEquals
@@ -897,6 +917,20 @@ index 0000000..fe17ca3
 +
 +class PlaybackNetworkPolicyTest {
 +    private val policy = PlaybackNetworkPolicy
++
++    @Test fun refreshOnlyTheFailedAddressOnceBeforeAnyAudioIsCached() {
++        val url = "https://example.invalid/a"
++        policy.rememberStall(url)
++        assertFalse(policy.refreshStalled(url, 100, false))
++        assertFalse(policy.refreshStalled(url, 0, true))
++        assertFalse(policy.refreshStalled(null, 0, false))
++        assertFalse(policy.refreshStalled(url + "2", 0, false))
++        assertTrue(policy.refreshStalled(url, 0, false))
++        assertFalse(policy.refreshStalled(url, 0, false))
++        for (i in 0..16) policy.rememberStall("test-" + i)
++        assertFalse(policy.refreshStalled("test-0", 0, false))
++        for (i in 1..16) assertTrue(policy.refreshStalled("test-" + i, 0, false))
++    }
 +
 +    @Test fun expiredUrlsHaveOneOwner() {
 +        for (code in listOf(403, 410)) {

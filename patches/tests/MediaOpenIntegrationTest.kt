@@ -91,6 +91,9 @@ class MediaOpenIntegrationTest {
                 if (status == null) assertEquals(350L, previous)
                 assertEquals(if (status == 206 || status == 503) 350L else C.TIME_UNSET, first)
                 assertEquals(C.TIME_UNSET, retry(2))
+                val url = spec.uri.toString()
+                assertEquals(status == null, PlaybackNetworkPolicy.refreshStalled(url, 0, false))
+                assertFalse(PlaybackNetworkPolicy.refreshStalled(url, 0, false))
             } finally {
                 source.close()
                 client.connectionPool.evictAll()
