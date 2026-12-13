@@ -7,6 +7,13 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
+import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
+import com.maxrave.domain.extension.toGenericMediaItem
+import com.maxrave.domain.repository.TrackUnavailable
+import com.maxrave.domain.utils.toSongEntity
+import com.maxrave.media3.exoplayer.AutomaticAdvance
+import com.maxrave.media3.extension.toMediaItem
 import okhttp3.OkHttpClient
 import org.junit.Assert.*
 import org.junit.Test
@@ -102,6 +109,41 @@ class MediaOpenIntegrationTest {
             assertTrue(gotRange)
             assertTrue("socket not closed", closed)
         }
+    }
+
+    @Test fun trackArtworkSurvivesAllThreeConversions() {
+        val id = "Ab12_CD-345"
+        val base = "https://i.ytimg.com/vi/$id/"
+        val hq = base + "hqdefault.jpg"
+        val sd = base + "sddefault.jpg"
+        fun check(images: List<Thumbnail>?, expected: String) {
+            val track = Track(
+                album = null, artists = emptyList(), duration = "216", durationSeconds = 216,
+                isAvailable = true, isExplicit = false, likeStatus = null, thumbnails = images,
+                title = "test", videoId = id, videoType = null, category = null, feedbackTokens = null, resultType = null,
+            )
+            assertEquals(expected, track.toSongEntity().thumbnails)
+            assertEquals(expected, track.toGenericMediaItem().metadata.artworkUri)
+            assertEquals(expected, track.toMediaItem().mediaMetadata.artworkUri.toString())
+        }
+        check(emptyList(), hq)
+        check(null, hq)
+        check(listOf(Thumbnail(360, sd, 480)), sd)
+        check(listOf(Thumbnail(360, sd, 480), Thumbnail(0, " ", 0)), sd)
+    }
+
+    @Test fun media3KeepsExplicitRefusalSeparateFromTransportErrors() {
+        val advance = AutomaticAdvance()
+        advance.begin("a", "b")
+        fun failure(e: java.io.IOException) =
+            androidx.media3.exoplayer.ExoPlaybackException.createForSource(
+                e, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            )
+        assertNull(advance.skip(failure(SocketTimeoutException()), "b", "c"))
+        val refused = ResolutionFailed(TrackUnavailable("LOGIN_REQUIRED"))
+        assertEquals(-1L, PlaybackNetworkPolicy.retryDelay(refused, null, 1, false))
+        assertEquals("LOGIN_REQUIRED", advance.skip(failure(refused), "b", "c"))
+        assertNull(advance.skip(failure(refused), "c", "a"))
     }
 
     @Test fun noHeaders() = exercise(null)

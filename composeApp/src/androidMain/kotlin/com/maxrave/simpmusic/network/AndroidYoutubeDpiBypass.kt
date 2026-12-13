@@ -126,6 +126,7 @@ class AndroidYoutubeDpiBypass(context: Context) {
             "youtubei.googleapis.com",
             "googlevideo.com",
             "ytimg.com",
+            "yt3.googleusercontent.com",
             "youtu.be",
         )
         val selectorInstallLock = Any()

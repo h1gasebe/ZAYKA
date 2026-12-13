@@ -52,7 +52,7 @@ class NetworkFirstInterceptorTest {
     }
 
     @Test
-    fun noThumbnailAndBrokenMaxresUseHqExactlyOnce() = withFixture { fixture ->
+    fun noThumbnailAndBrokenMaxresUseHqExactlyOnce() = withFixture(ttlMillis = DAY_MS) { fixture ->
         val id = "Ab12_CD-345"
         val fallback = "https://i.ytimg.com/vi/$id/hqdefault.jpg"
         fixture.request = fixture.request.newBuilder().data(trackArtwork(id, null)).build()
@@ -62,6 +62,18 @@ class NetworkFirstInterceptorTest {
         fixture.client.code = 404
         assertIs<SuccessResult>(fixture.load())
         assertEquals(2, fixture.client.requests.size)
+    }
+
+    @Test
+    fun missingBothSourcesDoesNotRecurseOrPoisonDisk() = withFixture { fixture ->
+        val id = "Ab12_CD-345"
+        val album = "https://lh3.googleusercontent.com/cover"
+        fixture.client.code = 404
+        fixture.request = fixture.request.newBuilder().data(trackArtwork(id, album)).build()
+        assertIs<ErrorResult>(fixture.load())
+        assertEquals(2, fixture.client.requests.size)
+        assertEquals(null, fixture.diskBody(album))
+        assertEquals(null, fixture.diskBody("https://i.ytimg.com/vi/$id/hqdefault.jpg"))
     }
 
     @Test

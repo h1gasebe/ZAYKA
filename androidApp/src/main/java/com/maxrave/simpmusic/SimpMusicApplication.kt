@@ -156,7 +156,34 @@ class SimpMusicApplication :
                     add(
                         OkHttpNetworkFetcherFactory(
                             callFactory = {
-                                OkHttpClient()
+                                OkHttpClient.Builder()
+                                    .addInterceptor { chain ->
+                                        val request = chain.request()
+                                        val kind = when (request.url.host) {
+                                            "i.ytimg.com" -> "video"
+                                            "yt3.googleusercontent.com" -> "channel"
+                                            "lh3.googleusercontent.com" -> "album"
+                                            else -> return@addInterceptor chain.proceed(request)
+                                        }
+                                        val start = android.os.SystemClock.elapsedRealtime()
+                                        try {
+                                            val response = chain
+                                                .withConnectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                                                .withReadTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                                                .proceed(request)
+                                            if (BuildConfig.DEBUG) {
+                                                val ms = android.os.SystemClock.elapsedRealtime() - start
+                                                android.util.Log.d("SimpArtwork", "$kind headers=${response.code} ms=$ms")
+                                            }
+                                            response
+                                        } catch (e: java.io.IOException) {
+                                            if (BuildConfig.DEBUG && !chain.call().isCanceled()) {
+                                                android.util.Log.d("SimpArtwork", "$kind failure=${e.javaClass.simpleName}")
+                                            }
+                                            throw e
+                                        }
+                                    }
+                                    .build()
                             },
                         ),
                     )
