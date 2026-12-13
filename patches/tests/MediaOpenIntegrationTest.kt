@@ -289,8 +289,8 @@ class MediaOpenIntegrationTest {
     // Same main dispatcher as Media3ServiceModule. Use the actual ExoPlayer isPlaying
     // flag, not the adapter's optimistic PLAYING state or a successful HTTP open.
     @Test fun switchOnLoopback() {
-        for (scenario in listOf("cold", "slowPrefs", "ready", "pending", "double", "indexed")) {
-            repeat(3) { switchTrial(scenario, it) }
+        for (scenario in listOf("cold", "slowPrefs", "ready", "pending", "double", "indexed", "shared")) {
+            repeat(5) { switchTrial(scenario, it) }
         }
     }
 
@@ -314,7 +314,12 @@ class MediaOpenIntegrationTest {
         // complete before EOF, even while the server is holding the final bytes.
         val wave = pcmWave(30)
         val opened = ConcurrentLinkedQueue<String>()
+        val bOpen = java.util.concurrent.atomic.AtomicLong()
         val bSent = java.util.concurrent.atomic.AtomicBoolean()
+        // One paced link for both upcoming streams. Each active sender gets one
+        // 32 KiB block per turn. The outgoing A stream is already buffered.
+        val link = java.util.concurrent.locks.ReentrantLock(true)
+        val shared = scenario == "shared"
         val overlapped = java.util.concurrent.atomic.AtomicBoolean()
         // Keep EOF under test control. Robolectric can drain a complete short clip
         // before the test thread sees READY and automatically leave the selected item.
@@ -330,14 +335,34 @@ class MediaOpenIntegrationTest {
                         val input = socket.getInputStream().bufferedReader()
                         val id = input.readLine()?.substringAfter("GET /")?.substringBefore(" ") ?: return@use
                         while (!input.readLine().isNullOrEmpty()) Unit
+                        if (id == "b") bOpen.compareAndSet(0L, System.nanoTime())
                         opened.add(id)
                         if (id == "c" && !bSent.get()) overlapped.set(true)
-                        if (id == "b") Thread.sleep(if (scenario == "pending") 420L else 160L)
-                        if (id == "b") bSent.set(true)
+                        if (id == "b" && !shared) {
+                            Thread.sleep(if (scenario == "pending") 420L else 160L)
+                            bSent.set(true)
+                        }
                         socket.getOutputStream().apply {
                             write(("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
                                 "Content-Length: ${wave.size}\r\nConnection: close\r\n\r\n").toByteArray())
-                            write(wave, 0, wave.size - 8192)
+                            var offset = 0
+                            if (shared && id != "a") {
+                                while (offset < wave.size - 8192 && finish.count != 0L) {
+                                    val bytes = minOf(32768, wave.size - 8192 - offset)
+                                    link.lockInterruptibly()
+                                    try {
+                                        Thread.sleep(15)
+                                        write(wave, offset, bytes)
+                                        flush()
+                                        offset += bytes
+                                        if (id == "b" && offset >= 1048576) bSent.set(true)
+                                    } finally {
+                                        link.unlock()
+                                    }
+                                }
+                            } else {
+                                write(wave, 0, wave.size - 8192)
+                            }
                             flush()
                             finish.await(12, TimeUnit.SECONDS)
                             write(wave, wave.size - 8192, 8192)
@@ -371,7 +396,7 @@ class MediaOpenIntegrationTest {
             error("switch $scenario $phase timed out, opened=$opened state=${current().playbackState} index=${adapter.currentMediaItemIndex}")
         }
         try {
-            val warm = scenario in listOf("ready", "pending", "indexed")
+            val warm = scenario in listOf("ready", "pending", "indexed", "shared")
             field("precacheEnabled").setBoolean(adapter, warm)
             for (id in listOf("a", "b", "c")) {
                 adapter.addMediaItem(GenericMediaItem(id, "http://127.0.0.1:${server.localPort}/$id", GenericMediaMetadata.EMPTY, id))
@@ -380,7 +405,7 @@ class MediaOpenIntegrationTest {
             until("start") { current().isPlaying }
             if (warm) {
                 until("preload") { opened.contains("b") }
-                if (scenario == "pending") {
+                if (scenario == "pending" || shared) {
                     repeat(30) {
                         main.idleFor(java.time.Duration.ofMillis(5))
                         Thread.sleep(5)
@@ -391,6 +416,7 @@ class MediaOpenIntegrationTest {
             assertEquals("outgoing item ended before the command", 0, adapter.currentMediaItemIndex)
             val beforeReads = reads.get()
             val start = System.nanoTime()
+            val leadMs = if (warm) (start - bOpen.get()) / 1000000 else 0
             if (scenario == "indexed") {
                 adapter.seekTo(1, 0)
                 adapter.prepare()
@@ -403,7 +429,7 @@ class MediaOpenIntegrationTest {
             val ms = (System.nanoTime() - start) / 1000000
             val index = adapter.currentMediaItemIndex
             println("MEDIA_TEST switch name=$scenario trial=$sample ms=$ms index=$index opens=$opened " +
-                "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads}")
+                "reuse=${cached === current()} overlap=${overlapped.get()} prefReads=${reads.get() - beforeReads} leadMs=$leadMs")
             assertTrue(current().isPlaying)
             assertEquals(listOf("a", "b", "c")[index], current().currentMediaItem?.mediaId)
             assertEquals(30000L, current().duration)
@@ -414,6 +440,7 @@ class MediaOpenIntegrationTest {
             assertEquals(if (scenario == "double") 0 else 1, opened.count { it == "b" })
             if (scenario == "pending") assertFalse("second preload raced the requested one", overlapped.get())
             if (scenario == "slowPrefs") assertEquals(0, reads.get() - beforeReads)
+            if (warm) until("following prefetch") { opened.contains("c") }
         } finally {
             finish.countDown()
             adapter.release()
