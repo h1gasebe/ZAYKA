@@ -266,8 +266,8 @@ class MediaOpenIntegrationTest {
             }
             if (automatic) {
                 val player = field("currentPlayer").get(adapter) as ExoPlayer
-                klass.getDeclaredMethod("setupPlayerListenerInternal", ExoPlayer::class.java)
-                    .apply { isAccessible = true }.invoke(adapter, player)
+                klass.getDeclaredMethod("setupPlayerListenerInternal", ExoPlayer::class.java, java.lang.Boolean.TYPE)
+                    .apply { isAccessible = true }.invoke(adapter, player, false)
                 (field("activePlayerListener").get(adapter) as Player.Listener)
                     .onPlaybackStateChanged(Player.STATE_ENDED)
             } else {
@@ -321,7 +321,7 @@ class MediaOpenIntegrationTest {
     @Config(shadows = [ClockedPcmTrack::class])
     @Test fun switchOnLoopback() {
         for (scenario in listOf("cold", "slowPrefs", "ready", "pending", "double", "indexed", "shared", "doublePending", "doubleReady")) {
-            repeat(5) { switchTrial(scenario, it) }
+            repeat(9) { switchTrial(scenario, it) }
         }
     }
 
@@ -423,9 +423,9 @@ class MediaOpenIntegrationTest {
         fun until(phase: String, condition: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
             do {
-                main.idleFor(java.time.Duration.ofMillis(5))
+                main.idleFor(java.time.Duration.ofMillis(1))
                 if (condition()) return
-                Thread.sleep(5)
+                Thread.sleep(1)
             } while (System.nanoTime() < deadline)
             error("switch $scenario $phase timed out, opened=$opened pcm=${pcm.take(8)} pos=${current().currentPosition} buffered=${current().bufferedPosition} state=${current().playbackState} index=${adapter.currentMediaItemIndex}")
         }
@@ -441,9 +441,12 @@ class MediaOpenIntegrationTest {
             if (warm) {
                 until("preload") { opened.contains("b") }
                 if (pending || shared) {
-                    repeat(30) {
-                        main.idleFor(java.time.Duration.ofMillis(5))
-                        Thread.sleep(5)
+                    // Time relative to the server seeing B. A fixed number of sleeps
+                    // plus main-thread work gives a busier build an unfair head start.
+                    val deadline = bOpen.get() + TimeUnit.MILLISECONDS.toNanos(150)
+                    while (System.nanoTime() < deadline) {
+                        main.idleFor(java.time.Duration.ofMillis(1))
+                        java.util.concurrent.locks.LockSupport.parkNanos(minOf(1000000L, deadline - System.nanoTime()))
                     }
                 } else until("prepared") { playerFor("b")?.playbackState == Player.STATE_READY }
             }
