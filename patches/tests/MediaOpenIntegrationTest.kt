@@ -320,7 +320,7 @@ class MediaOpenIntegrationTest {
     // flag, not the adapter's optimistic PLAYING state or a successful HTTP open.
     @Config(shadows = [ClockedPcmTrack::class])
     @Test fun switchOnLoopback() {
-        for (scenario in listOf("cold", "slowPrefs", "ready", "pending", "double", "indexed", "shared")) {
+        for (scenario in listOf("cold", "slowPrefs", "ready", "pending", "double", "indexed", "shared", "doublePending", "doubleReady")) {
             repeat(5) { switchTrial(scenario, it) }
         }
     }
@@ -357,6 +357,8 @@ class MediaOpenIntegrationTest {
         // 8 KiB block per turn. The outgoing A stream is already buffered.
         val link = java.util.concurrent.locks.ReentrantLock(true)
         val shared = scenario == "shared"
+        val twice = scenario.startsWith("double")
+        val pending = scenario == "pending" || scenario == "doublePending"
         val overlapped = java.util.concurrent.atomic.AtomicBoolean()
         val workers = java.util.concurrent.Executors.newFixedThreadPool(5)
         val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
@@ -373,8 +375,9 @@ class MediaOpenIntegrationTest {
                         if (id == "b") bOpen.compareAndSet(0L, System.nanoTime())
                         opened.add(id)
                         if (id == "c" && !bSent.get()) overlapped.set(true)
+                        if (id == "c" && scenario == "doublePending") Thread.sleep(220L)
                         if (id == "b" || (id == "c" && shared)) {
-                            Thread.sleep(if (scenario == "pending") 420L else 160L)
+                            Thread.sleep(if (pending) 420L else 160L)
                             if (id == "b") bSent.set(true)
                         }
                         socket.getOutputStream().apply {
@@ -428,7 +431,7 @@ class MediaOpenIntegrationTest {
         }
         try {
             ShadowAudioTrack.addAudioDataListener(sink)
-            val warm = scenario in listOf("ready", "pending", "indexed", "shared")
+            val warm = scenario in listOf("ready", "pending", "indexed", "shared", "doublePending", "doubleReady")
             field("precacheEnabled").setBoolean(adapter, warm)
             for (id in listOf("a", "b", "c")) {
                 adapter.addMediaItem(GenericMediaItem(id, "http://127.0.0.1:${server.localPort}/$id", GenericMediaMetadata.EMPTY, id))
@@ -437,14 +440,15 @@ class MediaOpenIntegrationTest {
             until("start") { current().isPlaying && 512 in pcm }
             if (warm) {
                 until("preload") { opened.contains("b") }
-                if (scenario == "pending" || shared) {
+                if (pending || shared) {
                     repeat(30) {
                         main.idleFor(java.time.Duration.ofMillis(5))
                         Thread.sleep(5)
                     }
                 } else until("prepared") { playerFor("b")?.playbackState == Player.STATE_READY }
             }
-            val cached = playerFor("b")
+            if (scenario == "doubleReady") until("both prepared") { playerFor("c")?.playbackState == Player.STATE_READY }
+            val cached = playerFor(if (twice) "c" else "b")
             assertEquals("outgoing item ended before the command", 0, adapter.currentMediaItemIndex)
             val beforeReads = reads.get()
             val start = System.nanoTime()
@@ -455,7 +459,11 @@ class MediaOpenIntegrationTest {
                 adapter.playWhenReady = true
             } else {
                 adapter.seekToNext()
-                if (scenario == "double") adapter.seekToNext()
+                if (twice) adapter.seekToNext()
+            }
+            if (scenario == "doublePending" && System.getenv("SWITCH_CONTROL") != "v8") {
+                until("selected request") { opened.contains("c") }
+                assertNull("skipped preload survived until the next response", playerFor("b"))
             }
             until("switch") { adapter.currentMediaItemIndex > 0 && current().isPlaying && current().currentMediaItem?.mediaId != "a" }
             val ms = (System.nanoTime() - start) / 1000000
@@ -468,12 +476,13 @@ class MediaOpenIntegrationTest {
             assertEquals(30000L, current().duration)
             // The pinned control is measured with the same server and playback assertions.
             if (System.getenv("SWITCH_CONTROL") == "v8") return
-            assertEquals(if (scenario == "double") 2 else 1, index)
-            if (warm) assertSame("prepared player replaced", cached, current())
+            assertEquals(if (twice) 2 else 1, index)
+            if (warm && scenario != "doublePending") assertSame("prepared player replaced", cached, current())
             assertEquals(if (scenario == "double") 0 else 1, opened.count { it == "b" })
             if (scenario == "pending" || shared) assertFalse("second preload raced the requested one", overlapped.get())
+            if (twice) assertEquals(1, opened.count { it == "c" })
             if (scenario == "slowPrefs") assertEquals(0, reads.get() - beforeReads)
-            if (warm) until("following prefetch") { opened.contains("c") }
+            if (warm && !twice) until("following prefetch") { opened.contains("c") }
         } finally {
             ShadowAudioTrack.removeAudioDataListener(sink)
             adapter.release()

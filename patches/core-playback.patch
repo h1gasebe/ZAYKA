@@ -1361,7 +1361,7 @@ index 0000000..61e7461
 +    }
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
-index 66aee07..837b22a 100644
+index 66aee07..7e0da1d 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 @@ -51,6 +51,7 @@ import com.maxrave.media3.audio.EightDAudioProcessor
@@ -1583,13 +1583,23 @@ index 66aee07..837b22a 100644
                  try {
                      transitionToState(InternalState.PREPARING)
  
+@@ -1872,7 +1898,7 @@ internal class CrossfadeExoPlayerAdapter(
+                     currentPlayerFilter = playerFilter
+ 
+                     // 4. Setup our listener on new player
+-                    setupPlayerListenerInternal(player)
++                    setupPlayerListenerInternal(player, promoted = cachedPlayerEntry != null)
+ 
+                     // 5. Swap ForwardingPlayer delegate (moves MediaSession's listeners from old to new)
+                     forwardingPlayer.swapDelegate(player)
 @@ -1935,12 +1961,19 @@ internal class CrossfadeExoPlayerAdapter(
                          loadAudioMetaIfNeeded(videoId)
                      }
  
 -                    // Trigger precaching
+-                    triggerPrecachingInternal()
 +                    // A promoted player may already be ready and send no new READY event.
-                     triggerPrecachingInternal()
++                    triggerPrecachingInternal(promoted = cachedPlayerEntry != null)
                  } catch (e: Exception) {
                      if (e is CancellationException) throw e
                      Logger.e(TAG, "Load track error: ${e.message}", e)
@@ -1604,6 +1614,15 @@ index 66aee07..837b22a 100644
                      transitionToState(InternalState.ERROR)
                  }
              }
+@@ -1958,7 +1991,7 @@ internal class CrossfadeExoPlayerAdapter(
+      * When crossfade starts, the listener is moved from old player to new player.
+      * The old player's STATE_ENDED event is then ignored (no listener to handle it).
+      */
+-    private fun setupPlayerListenerInternal(player: ExoPlayer) {
++    private fun setupPlayerListenerInternal(player: ExoPlayer, promoted: Boolean = false) {
+         // Clean up old listener first
+         cleanupPlayerListenerInternal()
+ 
 @@ -1967,6 +2000,7 @@ internal class CrossfadeExoPlayerAdapter(
                  override fun onPlaybackStateChanged(playbackState: Int) {
                      when (playbackState) {
@@ -1625,7 +1644,7 @@ index 66aee07..837b22a 100644
                      }
                      if (isPlaying) {
 +                        automaticAdvance.reset()
-+                        triggerPrecachingInternal()
++                        triggerPrecachingInternal(promoted)
                          if (internalState != InternalState.PLAYING) {
                              transitionToState(InternalState.PLAYING)
                              notifyEqualizerIntent(true)
@@ -1836,14 +1855,18 @@ index 66aee07..837b22a 100644
  
          // Ensure MediaSession notification has correct metadata after crossfade completes.
          // setAudioAttributes() above may cause a brief audio session reset, so re-notify
-@@ -3367,12 +3446,21 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3365,18 +3444,31 @@ internal class CrossfadeExoPlayerAdapter(
+      * Creates ExoPlayer instances for upcoming tracks. Each player gets a MediaItem
+      * and calls prepare(), which triggers URL resolution and buffering via MediaSourceFactory.
       */
-     private fun triggerPrecachingInternal() {
+-    private fun triggerPrecachingInternal() {
++    private fun triggerPrecachingInternal(promoted: Boolean = false) {
          if (!precacheEnabled || playlist.isEmpty() || isCastActive) return
 +        // A queue update or a deferred trigger can arrive even after the active load failed.
 +        // Don't start two more resolutions while the requested item still needs the network.
 +        // A paused restore also reaches STATE_READY. It must not compete with a new link.
-+        if (internalState == InternalState.ERROR || currentPlayer?.isPlaying != true ||
++        if (internalState == InternalState.ERROR ||
++            (currentPlayer?.isPlaying != true && precachedPlayers.isEmpty()) ||
 +            currentPlayer?.currentMediaItem?.mediaId != currentMediaItem?.mediaId || isCrossfading
 +        ) return
  
@@ -1852,13 +1875,31 @@ index 66aee07..837b22a 100644
          precacheJob =
              coroutineScope.launch {
                  try {
-+                    if (currentPlayer?.isPlaying != true || isCastActive || isCrossfading ||
++                    // Building another decoder on Main in the promotion callback can
++                    // hold up the handoff. Give playback one frame before refilling.
++                    if (promoted && currentPlayer?.isPlaying == true) delay(16L)
++                    if (isCastActive || isCrossfading || internalState == InternalState.ERROR ||
 +                        currentPlayer?.currentMediaItem?.mediaId != currentMediaItem?.mediaId
 +                    ) return@launch
                      // The tracks Next will actually play, in Next's own order: shuffle-aware, wrapping
                      // under Repeat All. Picking `index + i` in playlist order precached tracks a shuffled
                      // queue never reached, and nothing released them until the queue was edited (#2619).
-@@ -3404,24 +3492,34 @@ internal class CrossfadeExoPlayerAdapter(
+-                    // Read before the job first suspends, so an edit landing meanwhile cannot shift them.
++                    // Read after any suspension so queue edits cannot shift these indices.
+                     val targets = mutableListOf<GenericMediaItem>()
+                     var from = localCurrentMediaItemIndex
+                     for (i in 1..maxPrecacheCount) {
+@@ -3397,6 +3489,9 @@ internal class CrossfadeExoPlayerAdapter(
+                         stale
+                     }
+ 
++                    // Retire skipped players even while the selection is buffering, but
++                    // only start more network work once the selection actually plays.
++                    if (currentPlayer?.isPlaying != true) return@launch
+                     for (mediaItem in targets) {
+                         if (!isActive) break
+ 
+@@ -3404,24 +3499,34 @@ internal class CrossfadeExoPlayerAdapter(
                          // (a radio repeats songs), and a second insert would overwrite the first player
                          // without releasing it. A live broadcast is not precached: buffered ahead, it
                          // would start behind the live edge by however long it waited in the queue.
@@ -1896,7 +1937,7 @@ index 66aee07..837b22a 100644
                      }
                  } catch (e: Exception) {
                      if (e !is CancellationException) {
-@@ -3449,9 +3547,22 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3449,9 +3554,22 @@ internal class CrossfadeExoPlayerAdapter(
          object : Player.Listener {
              private var attempts = 0
  
@@ -1920,7 +1961,7 @@ index 66aee07..837b22a 100644
                  attempts++
                  Logger.w(TAG, "Precache source error (attempt $attempts/$maxRetryCount) for $videoId: ${error.errorCodeName}")
                  coroutineScope.launch {
-@@ -3471,7 +3582,11 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3471,7 +3589,11 @@ internal class CrossfadeExoPlayerAdapter(
      /** Source errors a fresh stream URL can fix; the codes are explained in [setupPlayerListenerInternal]. */
      private fun PlaybackException.isRetryableSourceError(): Boolean =
          errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
