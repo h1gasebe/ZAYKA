@@ -171,7 +171,7 @@ class MediaOpenIntegrationTest {
 
     /** Inject only the outgoing EOF. The next source actually fails on ExoPlayer's loader
      * thread and the unmodified adapter, player listener and Media3 policy must handle it. */
-    @Test fun refusedAutomaticEntryStartsFollowingItem() = runQueue(true, true, 2)
+    @Test fun refusedAutomaticEntryStartsFollowingItem() = repeat(10) { runQueue(true, true, 2) }
 
     @Test fun manualSelectionNeverSkips() = runQueue(false, true, 1)
 
@@ -230,13 +230,18 @@ class MediaOpenIntegrationTest {
                     "next=${adapter.hasNextMediaItem()} ready=${adapter.playWhenReady} error=$error")
             }
             describe("begin")
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             while (System.nanoTime() < deadline) {
-                main.idle()
+                main.idleFor(java.time.Duration.ofMillis(10))
                 if (opened.isNotEmpty() && field("internalState").get(adapter).toString() == "ERROR") break
                 Thread.sleep(10)
             }
             describe("end")
+            if (adapter.currentMediaItemIndex != expected || field("internalState").get(adapter).toString() != "ERROR") {
+                org.robolectric.shadows.ShadowLog.getLogs().takeLast(20).forEach {
+                    println("MEDIA_TEST queue log " + it.msg.take(160) + " " + it.throwable?.javaClass?.simpleName)
+                }
+            }
             println("MEDIA_TEST queue auto=$automatic refusal=$unavailable opened=$opened index=${adapter.currentMediaItemIndex}")
             assertEquals(expected, adapter.currentMediaItemIndex)
             assertEquals(if (expected == 2) listOf("second", "third") else listOf("second"), opened.toList())
