@@ -325,7 +325,11 @@ class MediaOpenIntegrationTest {
         }
     }
 
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun explicitPlayAfterStalledOpenRetriesSameTrackOnce() = switchTrial("manualRetry", 0)
+
     private fun switchTrial(scenario: String, sample: Int) {
+        val manualRetry = scenario == "manualRetry"
         val app = RuntimeEnvironment.getApplication()
         val main = shadowOf(Looper.getMainLooper())
         val reads = java.util.concurrent.atomic.AtomicInteger()
@@ -374,6 +378,11 @@ class MediaOpenIntegrationTest {
                         val wave = waves.getValue(id)
                         if (id == "b") bOpen.compareAndSet(0L, System.nanoTime())
                         opened.add(id)
+                        if (manualRetry && id == "b" && opened.count { it == "b" } == 1) {
+                            socket.soTimeout = 13000
+                            input.read() // No headers. Wait for the timed-out client to disconnect.
+                            return@use
+                        }
                         if (id == "c" && !bSent.get()) overlapped.set(true)
                         if (id == "c" && scenario == "doublePending") Thread.sleep(220L)
                         if (id == "b" || (id == "c" && shared)) {
@@ -421,7 +430,7 @@ class MediaOpenIntegrationTest {
             return entry.javaClass.getDeclaredField("player").apply { isAccessible = true }.get(entry) as ExoPlayer
         }
         fun until(phase: String, condition: () -> Boolean) {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(if (manualRetry) 14L else 8L)
             do {
                 main.idleFor(java.time.Duration.ofMillis(1))
                 if (condition()) return
@@ -468,6 +477,18 @@ class MediaOpenIntegrationTest {
                 until("selected request") { opened.contains("c") }
                 assertNull("skipped preload survived until the next response", playerFor("b"))
             }
+            if (manualRetry) {
+                until("stalled open") { opened.contains("b") }
+                // The socket timeout uses real time. Media3 accounts for that same
+                // budget on Robolectric's virtual clock.
+                main.idleFor(java.time.Duration.ofMillis(PlaybackNetworkPolicy.READ_MS + 1L))
+                until("reported failure") { field("internalState").get(adapter).toString() == "ERROR" }
+                assertEquals(listOf("a", "b"), opened.toList())
+                assertEquals(1, adapter.currentMediaItemIndex)
+                assertFalse(current().isPlaying)
+                adapter.play()
+                adapter.play()
+            }
             until("switch") { adapter.currentMediaItemIndex > 0 && current().isPlaying && current().currentMediaItem?.mediaId != "a" }
             val ms = (System.nanoTime() - start) / 1000000
             val index = adapter.currentMediaItemIndex
@@ -481,7 +502,8 @@ class MediaOpenIntegrationTest {
             if (System.getenv("SWITCH_CONTROL") == "v8") return
             assertEquals(if (twice) 2 else 1, index)
             if (warm && scenario != "doublePending") assertSame("prepared player replaced", cached, current())
-            assertEquals(if (scenario == "double") 0 else 1, opened.count { it == "b" })
+            if (manualRetry) assertEquals(listOf("a", "b", "b"), opened.toList())
+            else assertEquals(if (scenario == "double") 0 else 1, opened.count { it == "b" })
             if (scenario == "pending" || shared) assertFalse("second preload raced the requested one", overlapped.get())
             if (twice) assertEquals(1, opened.count { it == "c" })
             if (scenario == "slowPrefs") assertEquals(0, reads.get() - beforeReads)
