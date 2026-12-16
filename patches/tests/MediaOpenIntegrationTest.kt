@@ -519,6 +519,93 @@ class MediaOpenIntegrationTest {
         }
     }
 
+    @Test fun stalledOpusOpensAacOnceWithinBudget() = alternative(null, true)
+    @Test fun temporaryFailureOpensAac() = alternative(503, true)
+    @Test fun rateLimitNeverTriesAac() = alternative(429, false)
+    @Test fun retryAfterNeverTriesAac() = alternative(503, false, retryAfter = true)
+    @Test fun partialCacheNeverChangesEncoding() = alternative(503, false, cached = true)
+    @Test fun dualStallHasNoThirdAttempt() = alternative(null, true, alsoStall = true)
+
+    private fun alternative(
+        code: Int?,
+        fallback: Boolean,
+        cached: Boolean = false,
+        retryAfter: Boolean = false,
+        alsoStall: Boolean = false,
+    ) {
+        val deadline = 1800L
+        val local = client.newBuilder().addInterceptor(AudioHeaderDeadline()).build()
+        ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { server ->
+            val base = "http://127.0.0.1:"+server.localPort
+            val requests = ConcurrentLinkedQueue<String>()
+            val accepted = mutableListOf<Thread>()
+            val listener = thread(isDaemon = true) {
+                repeat(if (fallback) 2 else 1) { index ->
+                    val sock = server.accept()
+                    accepted.add(thread(isDaemon = true) {
+                        sock.use {
+                            it.soTimeout = 4500
+                            val reader = it.getInputStream().bufferedReader()
+                            requests.add(reader.readLine())
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("X-Simp", true)) requests.add("leaked internal header")
+                            }
+                            if ((index == 0 && code == null) || (index == 1 && alsoStall)) {
+                                try { reader.read() } catch (_: java.io.IOException) { }
+                            } else {
+                                val extra = if (retryAfter) "Retry-After: 30\r\n" else ""
+                                val msg = if (index == 0)
+                                    "HTTP/1.1 $code Busy\r\n"+extra+"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                else "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                                it.getOutputStream().write(msg.toByteArray())
+                            }
+                        }
+                    })
+                }
+            }
+            val spec = DataSpec.Builder().setKey("test").setUri("$base/opus").build()
+            val source = FirstAudioSource(OkHttpDataSource.Factory(local).createDataSource(), { !cached }, deadline)
+            var switched = 0
+            source.alternate = { switched++; "$base/aac" }
+            val started = System.nanoTime()
+            try {
+                source.open(spec)
+                assertTrue(fallback && !alsoStall)
+                val data = ByteArray(4)
+                var n = 0
+                while (n < 4) {
+                    val count = source.read(data, n, 4 - n)
+                    assertTrue(count > 0)
+                    n += count
+                }
+                assertArrayEquals("abcd".toByteArray(), data)
+            } catch (e: java.io.IOException) {
+                if (alsoStall) {
+                    assertTrue(e is AudioOpenExhausted)
+                    val event = LoadEventInfo(1L, spec, spec.uri, emptyMap(), deadline, deadline, 0)
+                    assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(
+                        LoadErrorInfo(event, MediaLoadData(C.DATA_TYPE_MEDIA), e, 1),
+                    ))
+                } else {
+                    assertFalse(fallback)
+                    assertEquals(code, (e as HttpDataSource.InvalidResponseCodeException).responseCode)
+                }
+            } finally {
+                source.close()
+            }
+            val ms = (System.nanoTime() - started) / 1_000_000L
+            assertTrue("budget $ms", ms < deadline + 1200L)
+            listener.join(2500)
+            assertFalse(listener.isAlive)
+            accepted.forEach { it.join(1000) }
+            assertEquals(if (fallback) 1 else 0, switched)
+            val paths = requests.map { it.substringBefore(" HTTP") }
+            assertEquals(if (fallback) listOf("GET /opus", "GET /aac") else listOf("GET /opus"), paths)
+        }
+    }
+
     @Test fun noHeaders() = exercise(null)
     @Test fun partialRange() = exercise(206, 16384)
     @Test fun completeRange() = exercise(206, 32768)
