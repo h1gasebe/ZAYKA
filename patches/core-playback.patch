@@ -1064,7 +1064,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
  
  /**
   * Required repository first initialization
-@@ -266,133 +271,86 @@
+@@ -266,133 +271,105 @@
      streamRepository: StreamRepository,
      coroutineScope: CoroutineScope,
  ): DataSource.Factory {
@@ -1106,28 +1106,8 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
 -                            mediaId
 -                        },
 -                    )
-+    fun empty(key: String) = playerCache.getCachedSpans(key).isEmpty() &&
-+        downloadCache.getCachedSpans(key).isEmpty()
-+    return DataSource.Factory {
-+        val audio = FirstAudioSource(cacheDataSourceFactory.createDataSource(), ::empty)
-+        ResolvingDataSource(audio) resolve@{ dataSpec ->
-+            audio.alternate = null
-+            val mediaId = dataSpec.key ?: throw ResolutionFailed()
-+            val isVideo = mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)
-+            val videoId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-+            if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
-+
-+            // subrange takes an offset relative to the request, not uriPositionOffset. Never
-+            // expand a short range or allow a cache-only open to outlive the chunk we checked.
-+            val chunk = dataSpec.subrange(0L, PlaybackNetworkPolicy.chunkSize(dataSpec.length, 5L * 1024 * 1024))
-+            if (downloadCache.isFullyCached(mediaId, dataSpec.position) ||
-+                playerCache.isFullyCached(mediaId, dataSpec.position)
-+            ) {
-+                if (dataSpec.position == 0L) {
-+                    coroutineScope.launch(Dispatchers.IO) { streamRepository.updateFormat(videoId) }
-                 }
-+                return@resolve chunk
-             }
+-                }
+-            }
 -            Logger.d("Stream", "Cached $mediaId")
 -            // Every byte is on disk right now, so CacheDataSource can serve this chunk
 -            // without ever reaching upstream, and the bare media id is safe as the URI.
@@ -1189,6 +1169,55 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
 -                            dataSpecReturn = dataSpec.withUri(audioUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
 -                            resolved = true
 -                            return@runBlocking
+-                        }
+-                    }
+-                }
+-                streamRepository
+-                    .getStream(
+-                        dataStoreManager,
+-                        mediaId,
+-                        isDownloading = false,
+-                        isVideo = false,
+-                    ).lastOrNull()
+-                    ?.let {
+-                        Logger.d("Stream", it)
+-                        Logger.d("Stream", "Audio")
+-                        dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+-                        resolved = true
+-                    }
+-            }
+-        }
+-        // getStream above is where a live broadcast is first recognised. Its HLS playlist URL must
+-        // not be read as a file, so this source fails and the track is rebuilt as HLS.
+-        if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
+-        if (!resolved) {
+-            Logger.e("Stream", "Failed to resolve stream URL for $mediaId")
+-            throw java.io.IOException("Failed to resolve stream URL for $mediaId")
+-        }
+-        return@Factory dataSpecReturn
++    fun empty(key: String) = playerCache.getCachedSpans(key).isEmpty() &&
++        downloadCache.getCachedSpans(key).isEmpty()
++    return DataSource.Factory {
++        val audio = FirstAudioSource(cacheDataSourceFactory.createDataSource(), ::empty)
++        ResolvingDataSource(audio) resolve@{ dataSpec ->
++            audio.alternate = null
++            audio.refresh = null
++            val mediaId = dataSpec.key ?: throw ResolutionFailed()
++            val isVideo = mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)
++            val videoId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
++            if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
++
++            // subrange takes an offset relative to the request, not uriPositionOffset. Never
++            // expand a short range or allow a cache-only open to outlive the chunk we checked.
++            val chunk = dataSpec.subrange(0L, PlaybackNetworkPolicy.chunkSize(dataSpec.length, 5L * 1024 * 1024))
++            if (downloadCache.isFullyCached(mediaId, dataSpec.position) ||
++                playerCache.isFullyCached(mediaId, dataSpec.position)
++            ) {
++                if (dataSpec.position == 0L) {
++                    coroutineScope.launch(Dispatchers.IO) { streamRepository.updateFormat(videoId) }
++                }
++                return@resolve chunk
++            }
 +
 +            // A HEAD request cannot establish that the real byte range is readable. Open it
 +            // once. The player invalidates the signed URL on an actual 403/410 response.
@@ -1207,8 +1236,41 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
 +                            ))
 +                        }?.let {
 +                            if (isVideo) it.videoUrl else it.audioUrl
-                         }
-+                        cached?.takeIf { it.isNotBlank() } ?: streamRepository.getStream(
++                        }
++                        suspend fun selectBackup(aac: com.maxrave.domain.data.entities.NewFormatEntity): String? {
++                            val link = aac.audioUrl ?: return null
++                            if (!empty(mediaId)) return null
++                            streamRepository.insertNewFormat(aac)
++                            return link
++                        }
++                        if (!cached.isNullOrBlank()) {
++                            if (cleanStart && (format?.itag == 251 || format?.itag == 140) &&
++                                QUALITY.itagOf(dataStoreManager.quality.first()) == 251 &&
++                                cached.toUri().let { it.scheme == "https" && PlaybackNetworkPolicy.isMediaCdn(it.host.orEmpty()) }
++                            ) {
++                                // Reuse a healthy link without a probe. On a zero-byte failure,
++                                // use only URLs supplied by a new response for this track.
++                                audio.refresh = {
++                                    var aac: com.maxrave.domain.data.entities.NewFormatEntity? = null
++                                    val fresh = try {
++                                        streamRepository.getStream(
++                                            dataStoreManager,
++                                            videoId,
++                                            isDownloading = false,
++                                            isVideo = false,
++                                            reportUnavailable = true,
++                                            onAlternateAudio = { aac = it },
++                                        ).lastOrNull()
++                                    } catch (unavailable: com.maxrave.domain.repository.TrackUnavailable) {
++                                        throw ResolutionFailed(unavailable)
++                                    }
++                                    if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
++                                    if (format?.itag == 251) aac?.let { selectBackup(it) } ?: fresh else fresh
++                                }
++                            }
++                            return@withTimeoutOrNull cached
++                        }
++                        streamRepository.getStream(
 +                            dataStoreManager,
 +                            videoId,
 +                            isDownloading = false,
@@ -1217,61 +1279,25 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
 +                            audioMimeType = if (!isVideo && !cleanStart && format?.itag == 140) "audio/mp4" else null,
 +                            reportUnavailable = true,
 +                            onAlternateAudio = if (!cleanStart) null else { aac ->
-+                                audio.alternate = {
-+                                    val link = aac.audioUrl
-+                                    if (link == null || !empty(mediaId)) {
-+                                        null
-+                                    } else {
-+                                        try {
-+                                            runBlocking(Dispatchers.IO) {
-+                                                streamRepository.insertNewFormat(aac)
-+                                            }
-+                                        } catch (e: InterruptedException) {
-+                                            Thread.currentThread().interrupt()
-+                                            throw InterruptedIOException("Audio fallback cancelled").apply { initCause(e) }
-+                                        }
-+                                        link
-+                                    }
-+                                }
++                                audio.alternate = { selectBackup(aac) }
 +                            },
 +                        ).lastOrNull()
-                     }
-                 }
--                streamRepository
--                    .getStream(
--                        dataStoreManager,
--                        mediaId,
--                        isDownloading = false,
--                        isVideo = false,
--                    ).lastOrNull()
--                    ?.let {
--                        Logger.d("Stream", it)
--                        Logger.d("Stream", "Audio")
--                        dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
--                        resolved = true
--                    }
++                    }
++                }
 +            } catch (unavailable: com.maxrave.domain.repository.TrackUnavailable) {
 +                throw ResolutionFailed(unavailable)
 +            } catch (interrupted: InterruptedException) {
 +                Thread.currentThread().interrupt()
 +                throw InterruptedIOException("Media resolution cancelled").apply { initCause(interrupted) }
-             }
--        }
--        // getStream above is where a live broadcast is first recognised. Its HLS playlist URL must
--        // not be read as a file, so this source fails and the track is rebuilt as HLS.
--        if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
--        if (!resolved) {
--            Logger.e("Stream", "Failed to resolve stream URL for $mediaId")
--            throw java.io.IOException("Failed to resolve stream URL for $mediaId")
++            }
 +            if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
 +            if (url.isNullOrBlank()) throw ResolutionFailed()
 +            chunk.withUri(url.toUri())
-         }
--        return@Factory dataSpecReturn
++        }
      }
  }
  
-@@ -546,7 +504,7 @@
+@@ -546,7 +523,7 @@
          ).setCacheWriteDataSinkFactory(null)
          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
  
@@ -1280,7 +1306,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
  @UnstableApi
  private fun provideHttpDataSourceFactory(
      context: Context,
-@@ -557,16 +515,16 @@
+@@ -557,16 +534,16 @@
          OkHttpDataSource.Factory(
              OkHttpClient
                  .Builder()
@@ -1307,7 +1333,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
          ),
      )
  
-@@ -648,4 +606,4 @@
+@@ -648,4 +625,4 @@
      musicService: IBinder?,
  ) {
      (musicService as? SimpleMediaService.MusicBinder)?.setActivitySession(context, cls)
@@ -1316,10 +1342,9 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
 new file mode 100644
-index 0000000..5546e41
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,51 @@
 +package com.maxrave.media3.di
 +
 +import android.os.SystemClock
@@ -1349,6 +1374,10 @@ index 0000000..5546e41
 +    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = mark("connect ${proxy.type()}")
 +    override fun secureConnectStart(call: Call) = mark("tlsStart")
 +    override fun secureConnectEnd(call: Call, handshake: Handshake?) = mark("tlsEnd")
++    // Ephemeral IDs correlate hops within the process, without logging signed URLs or IPs.
++    override fun requestHeadersEnd(call: Call, request: okhttp3.Request) {
++        if (request.url.host.endsWith(".googlevideo.com")) mark("edge=${edgeId(request.url.host)}")
++    }
 +    override fun responseHeadersEnd(call: Call, response: Response) = mark("headers ${response.code}")
 +    override fun responseBodyStart(call: Call) = mark("bodyStart")
 +    override fun responseBodyEnd(call: Call, byteCount: Long) = mark("bodyEnd bytes=$byteCount")
@@ -1357,6 +1386,14 @@ index 0000000..5546e41
 +
 +    private companion object {
 +        val nextId = AtomicInteger()
++        private val edges = LinkedHashMap<String, Long>()
++        private var serial = 0L
++        fun edgeId(host: String) = synchronized(edges) {
++            edges[host] ?: (++serial).also {
++                if (edges.size >= 32) edges.remove(edges.keys.first())
++                edges[host] = it
++            }
++        }
 +    }
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt
@@ -3123,13 +3160,16 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/FirstAudioSource.kt
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,137 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
 +import androidx.media3.datasource.DataSource
 +import androidx.media3.datasource.DataSpec
 +import androidx.media3.datasource.HttpDataSource
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withTimeoutOrNull
 +import okhttp3.Interceptor
 +import okhttp3.Response
 +import okio.AsyncTimeout
@@ -3185,17 +3225,22 @@ new file mode 100644
 +) : DataSource by source {
 +    // The resolver supplies a second format from the very same player response.
 +    // Activate it only once the primary has closed and released its cache hole.
-+    var alternate: (() -> String?)? = null
++    var alternate: (suspend () -> String?)? = null
++    // A cached URL has no player response attached. Resolve only on an actual failed open.
++    var refresh: (suspend () -> String?)? = null
 +    private var opened = false
 +
 +    override fun close() {
 +        alternate = null
++        refresh = null
 +        source.close()
 +    }
 +
 +    override fun open(dataSpec: DataSpec): Long {
-+        val backup = alternate
++        val needsResolution = alternate == null && refresh != null
++        val backup = alternate ?: refresh
 +        alternate = null
++        refresh = null
 +        val key = dataSpec.key
 +        if (opened || backup == null || key == null || dataSpec.position != 0L || !emptyCache(key)) {
 +            return source.open(dataSpec).also { opened = true }
@@ -3204,14 +3249,32 @@ new file mode 100644
 +        fun remaining() = budgetMs - (System.nanoTime() - start) / 1_000_000L
 +        fun DataSpec.limited(ms: Long) = withAdditionalHeaders(mapOf(OPEN_LIMIT to ms.toString()))
 +        try {
-+            return source.open(dataSpec.limited(budgetMs / 2)).also { opened = true }
++            val firstLimit = if (needsResolution) budgetMs / 3 else budgetMs / 2
++            return source.open(dataSpec.limited(firstLimit)).also { opened = true }
 +        } catch (first: HttpDataSource.HttpDataSourceException) {
 +            if (!eligible(first) || Thread.currentThread().isInterrupted) throw first
 +            source.close()
 +            if (remaining() <= 0 || !emptyCache(key)) throw AudioOpenExhausted(first)
-+            val url = backup() ?: throw AudioOpenExhausted(first)
++            val original = dataSpec.uri.toString()
++            // Reserve part of the one open budget for the actual second GET.
++            val url = try {
++                runBlocking(Dispatchers.IO) {
++                    withTimeoutOrNull(remaining() - budgetMs / 12) { backup() }
++                }
++            } catch (e: InterruptedException) {
++                Thread.currentThread().interrupt()
++                throw InterruptedIOException("Audio fallback cancelled").apply { initCause(e) }
++            } catch (e: IOException) {
++                throw AudioOpenExhausted(e).apply { addSuppressed(first) }
++            }
++            if (url.isNullOrBlank() || url == original) {
++                PlaybackNetworkPolicy.rememberStall(original)
++                throw AudioOpenExhausted(first)
++            }
 +            val left = remaining()
-+            if (left <= 0 || Thread.currentThread().isInterrupted) throw AudioOpenExhausted(first)
++            if (left <= 0 || Thread.currentThread().isInterrupted || !emptyCache(key)) {
++                throw AudioOpenExhausted(first)
++            }
 +            try {
 +                return source.open(dataSpec.withUri(android.net.Uri.parse(url)).limited(left)).also { opened = true }
 +            } catch (second: IOException) {
@@ -3228,7 +3291,10 @@ new file mode 100644
 +                error.headerFields.keys.none { it.equals("Retry-After", ignoreCase = true) }
 +        }
 +        val causes = generateSequence<Throwable>(error) { it.cause }.take(12)
-+        return causes.any { it is SocketTimeoutException } &&
++        return causes.any {
++            it is SocketTimeoutException || it is java.net.ConnectException ||
++                it is java.net.UnknownHostException || it is java.net.NoRouteToHostException
++        } &&
 +            causes.none { it is SSLException || (it is InterruptedIOException && it !is SocketTimeoutException) }
 +    }
 +}

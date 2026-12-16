@@ -530,12 +530,33 @@ class MediaOpenIntegrationTest {
     @Test fun partialCacheNeverChangesEncoding() = alternative(503, false, cached = true)
     @Test fun dualStallHasNoThirdAttempt() = alternative(null, true, alsoStall = true)
 
+    @Test fun expiredEdgeWithCachedUrlRefreshesOnce() = alternative(null, true, refresh = true)
+    @Test fun cachedUrlRespectsRetryAfter() = alternative(503, false, retryAfter = true, refresh = true)
+    @Test fun cachedUrlNeverRefreshesOverExistingBytes() = alternative(503, false, cached = true, refresh = true)
+    @Test fun identicalLinkIsNotOpenedTwice() = alternative(503, false, refresh = true, identical = true)
+    @Test fun slowRefreshConsumesRemainingBudget() = alternative(null, false, refresh = true, slow = true)
+    @Test fun cachedUrlHasNoThirdAttempt() = alternative(null, true, refresh = true, alsoStall = true)
+    @Test fun successfulCachedOpenNeedsNoPlayerCall() {
+        val source = FirstAudioSource(ByteArrayDataSource(byteArrayOf(1, 2, 3)), { true })
+        source.refresh = { error("unexpected resolution") }
+        val spec = DataSpec.Builder().setKey("test").setUri("https://example.invalid/audio").build()
+        try {
+            assertEquals(3L, source.open(spec))
+            assertNull(source.refresh)
+        } finally {
+            source.close()
+        }
+    }
+
     private fun alternative(
         code: Int?,
         fallback: Boolean,
         cached: Boolean = false,
         retryAfter: Boolean = false,
         alsoStall: Boolean = false,
+        refresh: Boolean = false,
+        slow: Boolean = false,
+        identical: Boolean = false,
     ) {
         val deadline = 1800L
         val local = client.newBuilder().addInterceptor(AudioHeaderDeadline()).build()
@@ -572,7 +593,15 @@ class MediaOpenIntegrationTest {
             val spec = DataSpec.Builder().setKey("test").setUri("$base/opus").build()
             val source = FirstAudioSource(OkHttpDataSource.Factory(local).createDataSource(), { !cached }, deadline)
             var switched = 0
-            source.alternate = { switched++; "$base/aac" }
+            if (refresh) {
+                source.refresh = {
+                    switched++
+                    if (slow) kotlinx.coroutines.delay(deadline * 4)
+                    if (identical) "$base/opus" else "$base/aac"
+                }
+            } else {
+                source.alternate = { switched++; "$base/aac" }
+            }
             val started = System.nanoTime()
             try {
                 source.open(spec)
@@ -586,7 +615,7 @@ class MediaOpenIntegrationTest {
                 }
                 assertArrayEquals("abcd".toByteArray(), data)
             } catch (e: java.io.IOException) {
-                if (alsoStall) {
+                if (alsoStall || slow || identical) {
                     assertTrue(e is AudioOpenExhausted)
                     val event = LoadEventInfo(1L, spec, spec.uri, emptyMap(), deadline, deadline, 0)
                     assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(
@@ -604,7 +633,7 @@ class MediaOpenIntegrationTest {
             listener.join(2500)
             assertFalse(listener.isAlive)
             accepted.forEach { it.join(1000) }
-            assertEquals(if (fallback) 1 else 0, switched)
+            assertEquals(if (fallback || slow || identical) 1 else 0, switched)
             val paths = requests.map { it.substringBefore(" HTTP") }
             assertEquals(if (fallback) listOf("GET /opus", "GET /aac") else listOf("GET /opus"), paths)
         }
