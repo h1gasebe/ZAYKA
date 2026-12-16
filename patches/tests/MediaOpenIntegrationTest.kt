@@ -521,6 +521,7 @@ class MediaOpenIntegrationTest {
 
     @Test fun stalledOpusOpensAacOnceWithinBudget() = alternative(null, true)
     @Test fun temporaryFailureOpensAac() = alternative(503, true)
+    @Test fun forbiddenNeverTriesAac() = alternative(403, false)
     @Test fun rateLimitNeverTriesAac() = alternative(429, false)
     @Test fun retryAfterNeverTriesAac() = alternative(503, false, retryAfter = true)
     @Test fun partialCacheNeverChangesEncoding() = alternative(503, false, cached = true)
