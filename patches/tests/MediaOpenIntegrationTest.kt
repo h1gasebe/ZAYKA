@@ -150,9 +150,12 @@ class MediaOpenIntegrationTest {
                 println("MEDIA_TEST code=$status open=$open loaded=$loaded ms=$duration previous=$previous retry=$first")
                 if (status == null) assertEquals(350L, previous)
                 assertEquals(if (status == 206 || status == 503) 350L else C.TIME_UNSET, first)
-                assertEquals(C.TIME_UNSET, retry(2))
                 val url = spec.uri.toString()
-                assertEquals(status == null, PlaybackNetworkPolicy.refreshStalled(url, 0, false))
+                // A fast 503 still gets exactly one retry. If it also fails, the next
+                // explicit open must discard that URL instead of repeating it forever.
+                if (status == 503) assertFalse(PlaybackNetworkPolicy.refreshStalled(url, 0, false))
+                assertEquals(C.TIME_UNSET, retry(2))
+                assertEquals(status == null || status == 503, PlaybackNetworkPolicy.refreshStalled(url, 0, false))
                 assertFalse(PlaybackNetworkPolicy.refreshStalled(url, 0, false))
             } finally {
                 source.close()
