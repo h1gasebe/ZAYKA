@@ -208,6 +208,8 @@ class MediaOpenIntegrationTest {
 
     @Test fun manualSelectionNeverSkips() = runQueue(false, true, 1)
 
+    @Test fun twoStalledAudioOpensAdvanceOnce() = runQueue(true, false, 2, playable = true, stalled = true)
+    @Test fun manuallySelectedStalledTrackIsKept() = runQueue(false, false, 1, stalled = true)
     @Test fun ordinaryNetworkErrorNeverSkips() = runQueue(true, false, 1)
 
     @Test fun availablePcmAfterRefusalReachesPlayback() = runQueue(true, true, 2, playable = true)
@@ -238,7 +240,7 @@ class MediaOpenIntegrationTest {
             call(method.name)
         } as T
 
-    private fun runQueue(automatic: Boolean, unavailable: Boolean, expected: Int, playable: Boolean = false) {
+    private fun runQueue(automatic: Boolean, unavailable: Boolean, expected: Int, playable: Boolean = false, stalled: Boolean = false) {
         val app = RuntimeEnvironment.getApplication()
         val settings = stub<DataStoreManager> { getter ->
             if (getter == "getCrossfadeDuration") flowOf(0) else flowOf("FALSE")
@@ -249,6 +251,7 @@ class MediaOpenIntegrationTest {
         val source = ResolvingDataSource.Factory(DataSource.Factory { ByteArrayDataSource(bytes) }) { spec ->
             val id = spec.key ?: spec.uri.lastPathSegment
             opened.add(id.orEmpty())
+            if (id == "second" && stalled) throw AudioOpenExhausted(AudioHeaderTimeout(), AudioHeaderTimeout())
             if (id == "second" && unavailable) throw ResolutionFailed(TrackUnavailable("LOGIN_REQUIRED"))
             if (id == "third" && playable) spec else throw ResolutionFailed()
         }
@@ -617,6 +620,7 @@ class MediaOpenIntegrationTest {
             } catch (e: java.io.IOException) {
                 if (alsoStall || slow || identical) {
                     assertTrue(e is AudioOpenExhausted)
+                    assertEquals(alsoStall && code == null, (e as AudioOpenExhausted).bothHeadersTimedOut)
                     val event = LoadEventInfo(1L, spec, spec.uri, emptyMap(), deadline, deadline, 0)
                     assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(
                         LoadErrorInfo(event, MediaLoadData(C.DATA_TYPE_MEDIA), e, 1),

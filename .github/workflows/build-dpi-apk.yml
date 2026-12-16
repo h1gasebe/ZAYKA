@@ -59,12 +59,19 @@ jobs:
       - name: Report test and APK checksums
         run: |
           grep -h '<testsuite ' core/media/media3/build/test-results/testDebugUnitTest/*PlaybackNetworkPolicyTest.xml
-          sha256sum androidApp/build/outputs/apk/debug/*arm64-v8a*.apk
+          apk=(androidApp/build/outputs/apk/debug/*arm64-v8a*.apk)
+          test "${#apk[@]}" -eq 1
+          sha256sum "$apk"
+          tools=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          "$tools" verify --verbose "$apk"
+          "$(dirname "$tools")/aapt" dump badging "$apk" > "$RUNNER_TEMP/arm64-badging.txt"
+          grep -F "package: name='com.maxrave.simpmusic.dev.nettest9fix4'" "$RUNNER_TEMP/arm64-badging.txt"
+          grep -E "native-code:.*'arm64-v8a'" "$RUNNER_TEMP/arm64-badging.txt"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: simpmusic-network-v9.3-arm64
+          name: simpmusic-network-v9.4-arm64
           path: androidApp/build/outputs/apk/debug/*arm64-v8a*.apk
           if-no-files-found: error
           retention-days: 14
@@ -265,7 +272,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=simpmusic-network-v9.3-arm64" --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "fix/android-stream-reliability")][0]')
+          metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=simpmusic-network-v9.4-arm64" --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "fix/android-stream-reliability")][0]')
           artifact=$(jq -er '.id' <<< "$metadata")
           sha=$(jq -er '.digest | sub("^sha256:";"")' <<< "$metadata")
           jq -r '.workflow_run.head_sha' <<< "$metadata"
@@ -276,5 +283,5 @@ jobs:
           tools=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
           "$tools" verify --verbose build.apk
           "$(dirname "$tools")/aapt" dump badging build.apk > badging.txt
-          grep -F "package: name='com.maxrave.simpmusic.dev.nettest9fix3'" badging.txt
+          grep -F "package: name='com.maxrave.simpmusic.dev.nettest9fix4'" badging.txt
           grep -E "native-code:.*'arm64-v8a'" badging.txt

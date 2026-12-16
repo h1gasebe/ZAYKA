@@ -1444,15 +1444,15 @@ index 0000000..843f957
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/AutomaticAdvance.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/AutomaticAdvance.kt
 new file mode 100644
-index 0000000..61e7461
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/AutomaticAdvance.kt
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,40 @@
 +package com.maxrave.media3.exoplayer
 +
 +import com.maxrave.domain.repository.TrackUnavailable
++import com.maxrave.media3.service.mediasourcefactory.AudioOpenExhausted
 +
-+/** Main-thread only. A refusal applies to one entry, never to the user's entire queue. */
++/** Main-thread only. A failed manual selection must never advance the queue. */
 +internal class AutomaticAdvance {
 +    private val visited = mutableSetOf<String>()
 +    private var target: String? = null
@@ -1472,7 +1472,14 @@ index 0000000..61e7461
 +        if (current == null || current != target || next == null || current == next ||
 +            current in visited || next in visited || visited.size >= 4
 +        ) return null
-+        val status = generateSequence(failure) { it.cause }.take(12)
++        val causes = generateSequence(failure) { it.cause }.take(12)
++        if (causes.filterIsInstance<AudioOpenExhausted>().any { it.bothHeadersTimedOut }) {
++            // If the network is down, stop on the following item until playback
++            // succeeds or the user chooses another track.
++            reset()
++            return "AUDIO_STALL"
++        }
++        val status = causes
 +            .filterIsInstance<TrackUnavailable>().firstOrNull()?.status ?: return null
 +        if (status != "LOGIN_REQUIRED" && status != "UNPLAYABLE") return null
 +        visited.add(current)
@@ -1481,7 +1488,6 @@ index 0000000..61e7461
 +    }
 +}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
-index 66aee07..dc54eec 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 @@ -51,6 +51,7 @@ import com.maxrave.media3.audio.EightDAudioProcessor
@@ -1800,7 +1806,7 @@ index 66aee07..dc54eec 100644
                      // ERROR_CODE_IO_FILE_NOT_FOUND (2005) = the resolver served a cache hit as a bare
                      //   media id and the cached spans were evicted (or cleared) mid-read, so
                      //   DefaultDataSource fell through to FileDataSource on a scheme-less URI. Media3
-@@ -2037,15 +2090,46 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2037,15 +2090,48 @@ internal class CrossfadeExoPlayerAdapter(
                      //   and resolves a real URL.
                      val isRetryableSourceError = error.isRetryableSourceError()
  
@@ -1825,7 +1831,9 @@ index 66aee07..dc54eec 100644
 +                                    playlist.getOrNull(nextIndex) !== next
 +                                ) return@launch
 +                                Logger.w(TAG, "Queue skipped unavailable entry: $reason")
-+                                val message = if (reason == "LOGIN_REQUIRED") {
++                                val message = if (reason == "AUDIO_STALL") {
++                                    com.maxrave.media3.R.string.queue_skipped_stall
++                                } else if (reason == "LOGIN_REQUIRED") {
 +                                    com.maxrave.media3.R.string.queue_skipped_login
 +                                } else {
 +                                    com.maxrave.media3.R.string.queue_skipped_unavailable
@@ -1849,7 +1857,7 @@ index 66aee07..dc54eec 100644
                          }
                          return
                      }
-@@ -2072,15 +2156,19 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2072,15 +2158,19 @@ internal class CrossfadeExoPlayerAdapter(
                              val resumePositionMs = cachedPosition.coerceAtLeast(0L)
                              coroutineScope.launch {
                                  try {
@@ -1870,7 +1878,7 @@ index 66aee07..dc54eec 100644
                                      Logger.e(TAG, "Retry failed: ${e.message}", e)
                                      propagatePlayerError(error)
                                  }
-@@ -2159,6 +2247,25 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2159,6 +2249,25 @@ internal class CrossfadeExoPlayerAdapter(
                  }
              }
  
@@ -1896,7 +1904,7 @@ index 66aee07..dc54eec 100644
          player.addListener(listener)
          activePlayerListener = listener
      }
-@@ -2168,6 +2275,8 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2168,6 +2277,8 @@ internal class CrossfadeExoPlayerAdapter(
       * During crossfade the listener is on secondaryPlayer, not currentPlayer.
       */
      private fun cleanupPlayerListenerInternal() {
@@ -1905,7 +1913,7 @@ index 66aee07..dc54eec 100644
          activePlayerListener?.let { listener ->
              currentPlayer?.removeListener(listener)
              secondaryPlayer?.removeListener(listener)
-@@ -2308,45 +2417,17 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2308,45 +2419,17 @@ internal class CrossfadeExoPlayerAdapter(
      private fun handleTrackEndInternal() {
          // While casting, track transitions are driven by the receiver queue.
          if (isCastActive) return
@@ -1961,7 +1969,7 @@ index 66aee07..dc54eec 100644
          }
      }
  
-@@ -2362,6 +2443,8 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2362,6 +2445,8 @@ internal class CrossfadeExoPlayerAdapter(
       */
      private fun triggerCrossfadeTransition(nextIndex: Int) {
          if (nextIndex !in playlist.indices || isCrossfading || isCastActive) return
@@ -1970,7 +1978,7 @@ index 66aee07..dc54eec 100644
  
          // Pinned now, not inside the launch: the target is already chosen, and an append that runs
          // before the fade makes it current must not take its slot.
-@@ -2462,6 +2545,7 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -2462,6 +2547,7 @@ internal class CrossfadeExoPlayerAdapter(
  
                  // Update now playing IMMEDIATELY (store from-index for cancel scenarios)
                  crossfadeFromIndex = localCurrentMediaItemIndex
@@ -1978,7 +1986,7 @@ index 66aee07..dc54eec 100644
                  localCurrentMediaItemIndex = nextIndex
                  unpinCurrent()
  
-@@ -3243,7 +3327,18 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3243,7 +3329,18 @@ internal class CrossfadeExoPlayerAdapter(
          // Reset state
          setCrossfading(false)
          crossfadeFromIndex = -1
@@ -1998,7 +2006,7 @@ index 66aee07..dc54eec 100644
  
          // Ensure MediaSession notification has correct metadata after crossfade completes.
          // setAudioAttributes() above may cause a brief audio session reset, so re-notify
-@@ -3365,18 +3460,31 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3365,18 +3462,31 @@ internal class CrossfadeExoPlayerAdapter(
       * Creates ExoPlayer instances for upcoming tracks. Each player gets a MediaItem
       * and calls prepare(), which triggers URL resolution and buffering via MediaSourceFactory.
       */
@@ -2032,7 +2040,7 @@ index 66aee07..dc54eec 100644
                      val targets = mutableListOf<GenericMediaItem>()
                      var from = localCurrentMediaItemIndex
                      for (i in 1..maxPrecacheCount) {
-@@ -3397,6 +3505,9 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3397,6 +3507,9 @@ internal class CrossfadeExoPlayerAdapter(
                          stale
                      }
  
@@ -2042,7 +2050,7 @@ index 66aee07..dc54eec 100644
                      for (mediaItem in targets) {
                          if (!isActive) break
  
-@@ -3404,24 +3515,34 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3404,24 +3517,34 @@ internal class CrossfadeExoPlayerAdapter(
                          // (a radio repeats songs), and a second insert would overwrite the first player
                          // without releasing it. A live broadcast is not precached: buffered ahead, it
                          // would start behind the live edge by however long it waited in the queue.
@@ -2080,7 +2088,7 @@ index 66aee07..dc54eec 100644
                      }
                  } catch (e: Exception) {
                      if (e !is CancellationException) {
-@@ -3449,9 +3570,22 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3449,9 +3572,22 @@ internal class CrossfadeExoPlayerAdapter(
          object : Player.Listener {
              private var attempts = 0
  
@@ -2104,7 +2112,7 @@ index 66aee07..dc54eec 100644
                  attempts++
                  Logger.w(TAG, "Precache source error (attempt $attempts/$maxRetryCount) for $videoId: ${error.errorCodeName}")
                  coroutineScope.launch {
-@@ -3471,7 +3605,11 @@ internal class CrossfadeExoPlayerAdapter(
+@@ -3471,7 +3607,11 @@ internal class CrossfadeExoPlayerAdapter(
      /** Source errors a fresh stream URL can fix; the codes are explained in [setupPlayerListenerInternal]. */
      private fun PlaybackException.isRetryableSourceError(): Boolean =
          errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
@@ -2375,30 +2383,29 @@ index 0000000..c5d4c40
 +}
 diff --git a/media/media3/src/main/res/values-ru/queue_messages.xml b/media/media3/src/main/res/values-ru/queue_messages.xml
 new file mode 100644
-index 0000000..8b1bb5d
 --- /dev/null
 +++ b/media/media3/src/main/res/values-ru/queue_messages.xml
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,5 @@
 +<resources>
 +    <string name="queue_skipped_unavailable">Недоступный трек пропущен</string>
++    <string name="queue_skipped_stall">Аудио не загрузилось. Перехожу к следующему треку</string>
 +    <string name="queue_skipped_login">Трек пропущен. Для него нужен вход в аккаунт</string>
 +</resources>
 diff --git a/media/media3/src/main/res/values/queue_messages.xml b/media/media3/src/main/res/values/queue_messages.xml
 new file mode 100644
-index 0000000..462dce3
 --- /dev/null
 +++ b/media/media3/src/main/res/values/queue_messages.xml
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,5 @@
 +<resources>
 +    <string name="queue_skipped_unavailable">Skipped an unavailable track</string>
++    <string name="queue_skipped_stall">Audio timed out. Playing the next track</string>
 +    <string name="queue_skipped_login">Skipped a track that requires sign-in</string>
 +</resources>
 diff --git a/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
 new file mode 100644
-index 0000000..bd3313c
 --- /dev/null
 +++ b/media/media3/src/test/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicyTest.kt
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,190 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
@@ -2457,7 +2464,31 @@ index 0000000..bd3313c
 +        assertEquals("content://library/42", songArtwork("Ab12_CD-345", "", "content://library/42"))
 +    }
 +
-+    @Test fun onlySkipExplicitRefusalsDuringAutomaticTransitions() {
++    @Test fun onlyOneAutomaticSkipAfterTwoHeaderDeadlines() {
++        val queue = AutomaticAdvance()
++        val first = IOException(AudioHeaderTimeout())
++        val second = IOException(AudioHeaderTimeout())
++        val both = IOException(AudioOpenExhausted(second, first))
++        assertNull(queue.skip(both, "b", "c"))
++        queue.begin("a", "b")
++        assertNull(queue.skip(AudioOpenExhausted(first), "b", "c"))
++        assertNull(queue.skip(AudioOpenExhausted(second, SocketTimeoutException()), "b", "c"))
++        assertNull(queue.skip(AudioOpenExhausted(InterruptedIOException(), first), "b", "c"))
++        assertNull(queue.skip(AudioOpenExhausted(AudioHeaderTimeout().apply {
++            initCause(SSLHandshakeException("failed"))
++        }, first), "b", "c"))
++        assertNull(queue.skip(both, "other", "c"))
++        assertNull(queue.skip(both, "b", null))
++        assertNull(queue.skip(both, "b", "a"))
++        assertEquals("AUDIO_STALL", queue.skip(both, "b", "c"))
++        assertNull(queue.skip(both, "c", "d"))
++        assertNull(queue.skip(TrackUnavailable("LOGIN_REQUIRED"), "c", "d"))
++        queue.begin("c", "d")
++        queue.reset()
++        assertNull(queue.skip(both, "d", "e"))
++    }
++
++    @Test fun ordinaryTimeoutIsNotARefusal() {
 +        val queue = AutomaticAdvance()
 +        val login = IOException(ResolutionFailed(TrackUnavailable("LOGIN_REQUIRED")))
 +        assertNull(queue.skip(login, "b", "c"))
@@ -3160,7 +3191,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/FirstAudioSource.kt
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,156 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -3183,6 +3214,8 @@ new file mode 100644
 +// Never forward it to a server, including on redirects.
 +private const val OPEN_LIMIT = "X-Simp-Open-Millis"
 +
++internal class AudioHeaderTimeout : SocketTimeoutException("Audio headers timed out")
++
 +internal class AudioHeaderDeadline : Interceptor {
 +    override fun intercept(chain: Interceptor.Chain): Response {
 +        val request = chain.request()
@@ -3200,7 +3233,7 @@ new file mode 100644
 +        val response = try {
 +            chain.proceed(clean)
 +        } catch (e: IOException) {
-+            if (timer.exit()) throw SocketTimeoutException("Audio headers timed out").apply { initCause(e) }
++            if (timer.exit()) throw AudioHeaderTimeout().apply { initCause(e) }
 +            throw e
 +        } catch (e: Throwable) {
 +            timer.exit()
@@ -3208,13 +3241,28 @@ new file mode 100644
 +        }
 +        if (timer.exit()) {
 +            response.close()
-+            throw SocketTimeoutException("Audio headers timed out")
++            throw AudioHeaderTimeout()
 +        }
 +        return response
 +    }
 +}
 +
-+internal class AudioOpenExhausted(cause: IOException) : IOException("Audio sources unavailable", cause)
++internal class AudioOpenExhausted(cause: IOException, firstOpen: IOException? = null) :
++    IOException("Audio sources unavailable", cause) {
++    // Only the two actual opens can signal a dual stall. Resolver and TLS errors,
++    // interrupted requests, HTTP status codes and a single timeout are distinct.
++    val bothHeadersTimedOut = firstOpen != null && headerDeadline(firstOpen) && headerDeadline(cause)
++
++    init {
++        if (firstOpen != null && firstOpen !== cause) addSuppressed(firstOpen)
++    }
++
++    private fun headerDeadline(error: IOException): Boolean {
++        val chain = generateSequence<Throwable>(error) { it.cause }.take(12)
++        return chain.any { it is AudioHeaderTimeout } &&
++            chain.none { it is SSLException || (it is InterruptedIOException && it !is SocketTimeoutException) }
++    }
++}
 +
 +/** One instance per progressive loader. No shared URL map or parallel transfer. */
 +@UnstableApi
@@ -3278,8 +3326,10 @@ new file mode 100644
 +            try {
 +                return source.open(dataSpec.withUri(android.net.Uri.parse(url)).limited(left)).also { opened = true }
 +            } catch (second: IOException) {
++                val exhausted = AudioOpenExhausted(second, first)
++                if (exhausted.bothHeadersTimedOut) PlaybackNetworkPolicy.rememberStall(original)
 +                PlaybackNetworkPolicy.rememberStall(url)
-+                throw AudioOpenExhausted(second).apply { addSuppressed(first) }
++                throw exhausted
 +            }
 +        }
 +    }
