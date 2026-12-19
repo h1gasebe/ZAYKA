@@ -643,6 +643,146 @@ class MediaOpenIntegrationTest {
         }
     }
 
+    @Test fun expiredRangeGetsOneRetryEvenBeforeFirstByte() {
+        val spec = DataSpec.Builder().setUri("https://media.invalid/old")
+            .setKey("track").setPosition(32768L).build()
+        fun retry(spec: DataSpec, count: Int): Long {
+            val failure = HttpDataSource.HttpDataSourceException(
+                SocketTimeoutException(), spec, androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+            )
+            val event = LoadEventInfo(7L, spec, spec.uri, emptyMap(), 9000L, 8100L, 0L)
+            return policy.getRetryDelayMsFor(LoadErrorInfo(event, MediaLoadData(C.DATA_TYPE_MEDIA), failure, count))
+        }
+        assertEquals(350L, retry(spec, 1))
+        assertEquals(C.TIME_UNSET, retry(spec, 2))
+        assertEquals(C.TIME_UNSET, retry(spec.buildUpon().setPosition(0).build(), 1))
+        assertEquals(C.TIME_UNSET, retry(spec.buildUpon().setKey("Videotrack").build(), 1))
+    }
+
+    @Test fun resumeAfterBodyTimeout() = resumePartial(false, false)
+    @Test fun resumeAfterCacheHole503() = resumePartial(true, false)
+    @Test fun respectRetryAfterAtCacheHole() = resumePartial(true, true)
+
+    private fun resumePartial(prefixOnDisk: Boolean, reject: Boolean) {
+        val app = RuntimeEnvironment.getApplication()
+        val database = androidx.media3.database.StandaloneDatabaseProvider(app)
+        fun cache() = androidx.media3.datasource.cache.SimpleCache(
+            java.io.File(app.cacheDir, java.util.UUID.randomUUID().toString()),
+            androidx.media3.datasource.cache.NoOpCacheEvictor(), database,
+        )
+        val offline = cache()
+        val disk = cache()
+        val key = "test-audio"
+        val bytes = pcmWave()
+        val boundary = 32768
+        val requests = ConcurrentLinkedQueue<String>()
+        val ranges = ConcurrentLinkedQueue<String>()
+        val local = OkHttpClient.Builder().retryOnConnectionFailure(false)
+            .readTimeout(650, TimeUnit.MILLISECONDS).build()
+        try {
+            if (prefixOnDisk) {
+                val hole = disk.startReadWrite(key, 0L, boundary.toLong())
+                try {
+                    val file = disk.startFile(key, 0L, boundary.toLong())
+                    file.outputStream().use { it.write(bytes, 0, boundary) }
+                    disk.commitFile(file, boundary.toLong())
+                } finally {
+                    disk.releaseHoleSpan(hole)
+                }
+            }
+            ServerSocket(0, 3, InetAddress.getByName("127.0.0.1")).use { server ->
+                val base = "http://127.0.0.1:" + server.localPort
+                server.soTimeout = 5000
+                val peer = thread(isDaemon = true) {
+                    repeat(if (reject) 1 else 2) {
+                        server.accept().use { socket ->
+                            socket.soTimeout = 4000
+                            val input = socket.getInputStream().bufferedReader()
+                            val path = input.readLine().split(" ")[1]
+                            requests.add(path)
+                            var range = ""
+                            while (true) {
+                                val line = input.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Range:", true)) range = line.substringAfter(":").trim()
+                            }
+                            ranges.add(range)
+                            val out = socket.getOutputStream()
+                            if (path == "/old" && prefixOnDisk) {
+                                val hint = if (reject) "Retry-After: 60\r\n" else ""
+                                out.write(("HTTP/1.1 503 Service Unavailable\r\n" + hint +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+                            } else {
+                                val start = if (path == "/new") boundary else 0
+                                out.write(("HTTP/1.1 206 Partial Content\r\nConnection: close\r\n" +
+                                    "Content-Length: " + (bytes.size-start) + "\r\nContent-Range: bytes " +
+                                    start + "-" + (bytes.size-1) + "/" + bytes.size + "\r\n\r\n").toByteArray())
+                                out.write(bytes, start, if (path == "/new") bytes.size-start else boundary)
+                                out.flush()
+                                if (path == "/old") try { input.read() } catch (_: java.io.IOException) { }
+                            }
+                        }
+                    }
+                }
+                val net = OkHttpDataSource.Factory(local)
+                val inner = androidx.media3.datasource.cache.CacheDataSource.Factory()
+                    .setCache(disk).setUpstreamDataSourceFactory(net)
+                val layered = androidx.media3.datasource.cache.CacheDataSource.Factory()
+                    .setCache(offline).setCacheWriteDataSinkFactory(null)
+                    .setUpstreamDataSourceFactory(inner).createDataSource()
+                val wrapped = AudioContinuation(FirstAudioSource(layered, { disk.getCachedSpans(it).isEmpty() }))
+                var renewals = 0
+                val source = ResolvingDataSource(wrapped) { s ->
+                    if (wrapped.takeFailure(key, s.position) != null) {
+                        renewals++
+                        s.withUri(android.net.Uri.parse(base + "/new"))
+                    } else s
+                }
+                val received = java.io.ByteArrayOutputStream()
+                fun consume() {
+                    val spec = DataSpec.Builder().setUri(base + "/old").setKey(key)
+                        .setPosition(received.size().toLong()).setLength((bytes.size-received.size()).toLong()).build()
+                    try {
+                        source.open(spec)
+                        val buf = ByteArray(4096)
+                        while (true) {
+                            val n = source.read(buf, 0, buf.size)
+                            if (n < 0) break
+                            received.write(buf, 0, n)
+                        }
+                    } finally {
+                        source.close()
+                    }
+                }
+                val failure = runCatching { consume() }.exceptionOrNull()
+                assertTrue("expected HTTP error: " + failure?.javaClass?.simpleName,
+                    failure is HttpDataSource.HttpDataSourceException)
+                assertEquals(boundary, received.size())
+                if (reject) {
+                    assertNull(wrapped.takeFailure(key, boundary.toLong()))
+                    assertEquals(1, requests.size)
+                } else {
+                    consume()
+                    assertEquals(1, renewals)
+                    assertArrayEquals(bytes, received.toByteArray())
+                    assertEquals(listOf("/old","/new"), requests.toList())
+                    assertTrue(ranges.last().startsWith("bytes=" + boundary + "-"))
+                    assertNull(wrapped.takeFailure(key, boundary.toLong()))
+                }
+                peer.join(2500)
+                assertFalse(peer.isAlive)
+                println("MEDIA_TEST continuation disk=$prefixOnDisk reject=$reject " +
+                    "received=" + received.size() + " requests=" + requests.size + " renewals=" + renewals)
+            }
+        } finally {
+            disk.release()
+            offline.release()
+            database.close()
+            local.connectionPool.evictAll()
+        }
+    }
+
     @Test fun noHeaders() = exercise(null)
     @Test fun partialRange() = exercise(206, 16384)
     @Test fun completeRange() = exercise(206, 32768)
