@@ -12,6 +12,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.GenericMediaMetadata
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.extension.plusSeconds
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter
 import com.maxrave.media3.waveform.WaveformReader
@@ -664,7 +665,15 @@ class MediaOpenIntegrationTest {
     @Test fun resumeAfterCacheHole503() = resumePartial(true, false)
     @Test fun respectRetryAfterAtCacheHole() = resumePartial(true, true)
 
-    private fun resumePartial(prefixOnDisk: Boolean, reject: Boolean) {
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun playerCompletesCachedPrefix() = resumePartial(true, false, playerTrial = true, control = true)
+
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun playerRecoversAfterCacheHole503() = resumePartial(true, false, playerTrial = true)
+
+    private fun resumePartial(
+        prefixOnDisk: Boolean, reject: Boolean, playerTrial: Boolean = false, control: Boolean = false,
+    ) {
         val app = RuntimeEnvironment.getApplication()
         val database = androidx.media3.database.StandaloneDatabaseProvider(app)
         fun cache() = androidx.media3.datasource.cache.SimpleCache(
@@ -695,7 +704,7 @@ class MediaOpenIntegrationTest {
                 val base = "http://127.0.0.1:" + server.localPort
                 server.soTimeout = 5000
                 val peer = thread(isDaemon = true) {
-                    repeat(if (reject) 1 else 2) {
+                    repeat(if (reject || control) 1 else 2) {
                         server.accept().use { socket ->
                             socket.soTimeout = 4000
                             val input = socket.getInputStream().bufferedReader()
@@ -709,18 +718,18 @@ class MediaOpenIntegrationTest {
                             }
                             ranges.add(range)
                             val out = socket.getOutputStream()
-                            if (path == "/old" && prefixOnDisk) {
+                            if (path == "/old" && prefixOnDisk && !control) {
                                 val hint = if (reject) "Retry-After: 60\r\n" else ""
                                 out.write(("HTTP/1.1 503 Service Unavailable\r\n" + hint +
                                     "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
                             } else {
-                                val start = if (path == "/new") boundary else 0
+                                val start = if (path == "/new" || control) boundary else 0
                                 out.write(("HTTP/1.1 206 Partial Content\r\nConnection: close\r\n" +
                                     "Content-Length: " + (bytes.size-start) + "\r\nContent-Range: bytes " +
                                     start + "-" + (bytes.size-1) + "/" + bytes.size + "\r\n\r\n").toByteArray())
-                                out.write(bytes, start, if (path == "/new") bytes.size-start else boundary)
+                                out.write(bytes, start, if (path == "/new" || control) bytes.size-start else boundary)
                                 out.flush()
-                                if (path == "/old") try { input.read() } catch (_: java.io.IOException) { }
+                                if (path == "/old" && !control) try { input.read() } catch (_: java.io.IOException) { }
                             }
                         }
                     }
@@ -728,9 +737,92 @@ class MediaOpenIntegrationTest {
                 val net = OkHttpDataSource.Factory(local)
                 val inner = androidx.media3.datasource.cache.CacheDataSource.Factory()
                     .setCache(disk).setUpstreamDataSourceFactory(net)
-                val layered = androidx.media3.datasource.cache.CacheDataSource.Factory()
+                val outer = androidx.media3.datasource.cache.CacheDataSource.Factory()
                     .setCache(offline).setCacheWriteDataSinkFactory(null)
-                    .setUpstreamDataSourceFactory(inner).createDataSource()
+                    .setUpstreamDataSourceFactory(inner)
+                    .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                if (playerTrial) {
+                    val format = com.maxrave.domain.data.entities.NewFormatEntity(
+                        videoId = key, itag = 251, mimeType = "audio/wav", codecs = "pcm",
+                        bitrate = 705600, sampleRate = 44100, contentLength = bytes.size.toLong(),
+                        loudnessDb = null, lengthSeconds = 2, playbackTrackingVideostatsPlaybackUrl = null,
+                        playbackTrackingAtrUrl = null, playbackTrackingVideostatsWatchtimeUrl = null,
+                        expiredTime = com.maxrave.domain.extension.now().plusSeconds(120L),
+                        cpn = null, audioUrl = base + "/old",
+                    )
+                    val renewals = java.util.concurrent.atomic.AtomicInteger()
+                    // Stub only catalogue and settings. The resolver, caches, renderer and loader are real.
+                    val repo = Proxy.newProxyInstance(
+                        StreamRepository::class.java.classLoader, arrayOf(StreamRepository::class.java),
+                    ) { _, method, args ->
+                        when (method.name) {
+                            "getNewFormat" -> flowOf(format)
+                            "getStream" -> {
+                                check(args?.contains(format) == true)
+                                renewals.incrementAndGet()
+                                flowOf(base + "/new")
+                            }
+                            else -> error("unexpected repository call " + method.name)
+                        }
+                    } as StreamRepository
+                    val real = com.maxrave.media3.di.provideResolvingDataSourceFactory(
+                        outer, offline, disk, stub<DataStoreManager> { null }, repo,
+                        CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                    )
+                    val player = ExoPlayer.Builder(app)
+                        .setMediaSourceFactory(DefaultMediaSourceFactory(real).apply { setLoadErrorHandlingPolicy(policy) })
+                        .build()
+                    val main = shadowOf(Looper.getMainLooper())
+                    val loads = ConcurrentLinkedQueue<Int>()
+                    val fatal = ConcurrentLinkedQueue<Int>()
+                    try {
+                        player.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+                            override fun onLoadError(
+                                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                                loadEventInfo: LoadEventInfo,
+                                mediaLoadData: MediaLoadData,
+                                error: java.io.IOException,
+                                wasCanceled: Boolean,
+                            ) {
+                                loads.add((error as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: -1)
+                            }
+                        })
+                        player.addListener(object : Player.Listener {
+                            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                                fatal.add(error.errorCode)
+                            }
+                        })
+                        player.setMediaItem(androidx.media3.common.MediaItem.Builder()
+                            .setUri(base + "/old").setMediaId(key).setCustomCacheKey(key).build())
+                        player.prepare()
+                        player.play()
+                        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+                        while (System.nanoTime() < until && player.playbackState != Player.STATE_ENDED &&
+                            player.playerError == null) {
+                            main.idleFor(java.time.Duration.ofMillis(10))
+                            Thread.sleep(5)
+                        }
+                        println("MEDIA_TEST playerRange control=$control loads=$loads fatal=$fatal " +
+                            "requests=$requests ranges=$ranges renewals=$renewals state=" +
+                            player.playbackState + " duration=" + player.duration)
+                        assertTrue(fatal.isEmpty())
+                        assertNull(player.playerError)
+                        assertEquals(if (control) emptyList<Int>() else listOf(503), loads.toList())
+                        assertEquals(if (control) 0 else 1, renewals.get())
+                        assertEquals(if (control) listOf("/old") else listOf("/old", "/new"), requests.toList())
+                        assertTrue(ranges.all { it.startsWith("bytes=" + boundary + "-") })
+                        assertEquals(2000L, player.duration)
+                        assertEquals(Player.STATE_ENDED, player.playbackState)
+                        assertTrue(disk.isCached(key, 0L, bytes.size.toLong()))
+                    } finally {
+                        player.release()
+                        main.idle()
+                    }
+                    peer.join(2500)
+                    assertFalse(peer.isAlive)
+                    return
+                }
+                val layered = outer.createDataSource()
                 val wrapped = AudioContinuation(FirstAudioSource(layered, { disk.getCachedSpans(it).isEmpty() }))
                 var renewals = 0
                 val source = ResolvingDataSource(wrapped) { s ->

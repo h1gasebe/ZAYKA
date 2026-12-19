@@ -20,16 +20,17 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamReposi
          onAlternateAudio: ((NewFormatEntity) -> Unit)?,
      ): Flow<String?> =
          flow {
-@@ -170,6 +171,20 @@
+@@ -170,6 +171,21 @@
                          response.streamingData?.adaptiveFormats?.filter { it.url.isNullOrEmpty().not() }
                              ?: emptyList(),
                      )
-+                    // A retry over a partial cache is read-only. Never overwrite the format
++                    // When a cache prefix exists, do not overwrite the saved format
 +                    // or choose another audio representation from the user's current settings.
 +                    if (pinnedAudio != null) {
 +                        val match = formatList.firstOrNull { item ->
 +                            val link = item.url ?: return@firstOrNull false
 +                            !isVideo && !isDownloading && !muxed && item.isAudio &&
++                                response.videoDetails?.videoId == videoId &&
 +                                pinnedAudio.matchesContinuation(
 +                                    videoId, item.itag, item.contentLength, item.mimeType, item.audioSampleRate, link,
 +                                )
@@ -79,6 +80,15 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
  import com.maxrave.media3.service.mediasourcefactory.AudioHeaderDeadline
  import androidx.media3.datasource.DataSource
  import androidx.media3.datasource.DataSpec
+@@ -263,7 +264,7 @@
+     }
+ 
+ @UnstableApi
+-private fun provideResolvingDataSourceFactory(
++internal fun provideResolvingDataSourceFactory(
+     cacheDataSourceFactory: CacheDataSource.Factory,
+     downloadCache: SimpleCache,
+     playerCache: SimpleCache,
 @@ -275,17 +276,21 @@
          downloadCache.getCachedSpans(key).isEmpty()
      return DataSource.Factory {
@@ -110,7 +120,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
                          }?.let {
                              if (isVideo) it.videoUrl else it.audioUrl
 +                        }
-+                        if (!cleanStart && !isVideo && format != null && !empty(mediaId)) {
++                        if (!cleanStart && !isVideo && format != null && (failedUri != null || !empty(mediaId))) {
 +                            val retryOldAddress = failedUri != null && cached != null &&
 +                                (failedUri == cached || failedUri.startsWith("$cached&cpn=") ||
 +                                    failedUri.startsWith("$cached&range=0-"))
