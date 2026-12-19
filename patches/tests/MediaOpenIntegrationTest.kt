@@ -1037,4 +1037,90 @@ class MediaOpenIntegrationTest {
             main.idle()
         }
     }
+
+    @Test fun fullTrackIsNotTruncatedAtAWindowBoundary() = windows(0L, -1L)
+    @Test fun seekAndExactEndArePreservedAcrossWindows() = windows(13515L, 1451000L)
+    @Test fun malformedContinuationIsNotAppended() = windows(0L, -1L, corrupt = true)
+    @Test fun unsupportedRangesFallBackOnce() = windows(0L, -1L, unsupported = true)
+
+    private fun windows(offset: Long, length: Long, corrupt: Boolean = false, unsupported: Boolean = false) {
+        val count = 2 * 1024 * 1024 + 65743
+        val bytes = ByteArray(count).also { java.util.Random(643L).nextBytes(it) }
+        val wanted = if (length < 0L) bytes.size - offset.toInt() else length.toInt()
+        val requests = ConcurrentLinkedQueue<String>()
+        val network = OkHttpClient.Builder().retryOnConnectionFailure(false)
+            .readTimeout(3, TimeUnit.SECONDS).build()
+        val source = AudioWindows(OkHttpDataSource.Factory(network).createDataSource()) { true }
+        val totalCalls = if (corrupt || unsupported) 2 else ((wanted + AudioWindows.WINDOW - 1) / AudioWindows.WINDOW).toInt()
+        ServerSocket(0, 3, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5000
+            val peer = thread(isDaemon = true) {
+                repeat(totalCalls) { call ->
+                    server.accept().use { socket ->
+                        val reader = socket.getInputStream().bufferedReader()
+                        var range = ""
+                        val path = reader.readLine()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Range:", true)) range = line.substringAfter(":").trim()
+                        }
+                        requests.add(range)
+                        val start = offset.toInt() + call * AudioWindows.WINDOW.toInt()
+                        val size = minOf(AudioWindows.WINDOW.toInt(), wanted - call * AudioWindows.WINDOW.toInt())
+                        val out = socket.getOutputStream()
+                        if (unsupported) {
+                            val payload = if (call == 0) 0 else count
+                            out.write(("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
+                                payload + "\r\n\r\n").toByteArray())
+                            if (payload > 0) out.write(bytes)
+                        } else {
+                            check(!path.contains("&range=0-"))
+                            val from = if (corrupt && call == 1) start - 1 else start
+                            out.write(("HTTP/1.1 206 Partial Content\r\nConnection: close\r\n" +
+                                "Content-Length: $size\r\nContent-Range: bytes $from-" + (start + size - 1) +
+                                "/$count\r\n\r\n").toByteArray())
+                            if (!corrupt || call == 0) out.write(bytes, start, size)
+                        }
+                    }
+                }
+            }
+            val spec = DataSpec.Builder()
+                .setUri("http://127.0.0.1:" + server.localPort + "/audio?itag=251&clen=$count&range=0-$count")
+                .setKey("test").setPosition(offset).setLength(length).build()
+            val received = java.io.ByteArrayOutputStream()
+            try {
+                assertEquals(wanted.toLong(), source.open(spec))
+                val error = runCatching {
+                    val buf = ByteArray(8137)
+                    while (true) {
+                        val n = source.read(buf, 0, buf.size)
+                        if (n < 0) break
+                        received.write(buf, 0, n)
+                    }
+                }.exceptionOrNull()
+                if (corrupt) {
+                    assertTrue(error is java.net.ProtocolException)
+                    assertEquals(AudioWindows.WINDOW.toInt(), received.size())
+                } else {
+                    if (error != null) throw error
+                    assertArrayEquals(bytes.copyOfRange(offset.toInt(), offset.toInt() + wanted), received.toByteArray())
+                }
+                peer.join(2000)
+                assertFalse(peer.isAlive)
+                val expected = (0 until totalCalls).map { call ->
+                    if (unsupported && call == 1) "" else {
+                        val from = offset + call * AudioWindows.WINDOW
+                        "bytes=$from-" + (minOf(offset + wanted, from + AudioWindows.WINDOW) - 1)
+                    }
+                }
+                assertEquals(expected, requests.toList())
+                println("MEDIA_TEST windows offset=$offset corrupt=$corrupt unsupported=$unsupported " +
+                    "received=" + received.size() + " requests=$requests")
+            } finally {
+                source.close()
+                network.connectionPool.evictAll()
+            }
+        }
+    }
 }
