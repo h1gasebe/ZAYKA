@@ -661,6 +661,7 @@ class MediaOpenIntegrationTest {
         assertEquals(C.TIME_UNSET, retry(spec.buildUpon().setKey("Videotrack").build(), 1))
     }
 
+    @Test fun resumeAfterTruncated206() = resumePartial(false, false, truncated = true)
     @Test fun resumeAfterBodyTimeout() = resumePartial(false, false)
     @Test fun resumeAfterCacheHole503() = resumePartial(true, false)
     @Test fun respectRetryAfterAtCacheHole() = resumePartial(true, true)
@@ -673,6 +674,7 @@ class MediaOpenIntegrationTest {
 
     private fun resumePartial(
         prefixOnDisk: Boolean, reject: Boolean, playerTrial: Boolean = false, control: Boolean = false,
+        truncated: Boolean = false,
     ) {
         val app = RuntimeEnvironment.getApplication()
         val database = androidx.media3.database.StandaloneDatabaseProvider(app)
@@ -729,7 +731,7 @@ class MediaOpenIntegrationTest {
                                     start + "-" + (bytes.size-1) + "/" + bytes.size + "\r\n\r\n").toByteArray())
                                 out.write(bytes, start, if (path == "/new" || control) bytes.size-start else boundary)
                                 out.flush()
-                                if (path == "/old" && !control) try { input.read() } catch (_: java.io.IOException) { }
+                                if (path == "/old" && !control && !truncated) try { input.read() } catch (_: java.io.IOException) { }
                             }
                         }
                     }
@@ -850,6 +852,11 @@ class MediaOpenIntegrationTest {
                 val failure = runCatching { consume() }.exceptionOrNull()
                 assertTrue("expected HTTP error: " + failure?.javaClass?.simpleName,
                     failure is HttpDataSource.HttpDataSourceException)
+                if (truncated) {
+                    assertTrue(generateSequence<Throwable>(failure) { it.cause }
+                        .any { it is java.net.ProtocolException && it.message == "unexpected end of stream" })
+                    assertTrue(AudioContinuation.canRestart(failure!!, key, 1000))
+                }
                 assertEquals(boundary, received.size())
                 if (reject) {
                     assertNull(wrapped.takeFailure(key, boundary.toLong()))
@@ -864,7 +871,7 @@ class MediaOpenIntegrationTest {
                 }
                 peer.join(2500)
                 assertFalse(peer.isAlive)
-                println("MEDIA_TEST continuation disk=$prefixOnDisk reject=$reject " +
+                println("MEDIA_TEST continuation disk=$prefixOnDisk reject=$reject truncated=$truncated " +
                     "received=" + received.size() + " requests=" + requests.size + " renewals=" + renewals)
             }
         } finally {
@@ -896,6 +903,12 @@ class MediaOpenIntegrationTest {
         assertFalse(AudioContinuation.canRestart(timeout(retry), "test", 1000))
         assertFalse(AudioContinuation.canRestart(java.io.InterruptedIOException(), "test", 1000))
         assertFalse(AudioContinuation.canRestart(AudioOpenExhausted(timeout(spec)), "test", 1000))
+        val badProtocol = HttpDataSource.HttpDataSourceException(
+            java.net.ProtocolException("unexpected status line"), spec,
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            HttpDataSource.HttpDataSourceException.TYPE_READ,
+        )
+        assertFalse(AudioContinuation.canRestart(badProtocol, "test", 1000))
     }
 
     @Config(shadows = [ClockedPcmTrack::class])

@@ -2,7 +2,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioContinuation.kt
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,101 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -93,7 +93,13 @@ new file mode 100644
 +                    e.headerFields.keys.none { it.equals("Retry-After", ignoreCase = true) }
 +            }
 +            val chain = generateSequence<Throwable>(e) { it.cause }.take(12)
-+            return chain.any { it is SocketTimeoutException } &&
++            // A 206 response can close before Content-Length bytes have arrived.
++            // Treat only premature body EOF as transient, never a generic protocol error.
++            val premature = e.type == HttpDataSource.HttpDataSourceException.TYPE_READ &&
++                chain.any { it is java.io.EOFException ||
++                    (it is java.net.ProtocolException && it.message == "unexpected end of stream")
++                }
++            return (premature || chain.any { it is SocketTimeoutException }) &&
 +                chain.none { it is SSLException || (it is InterruptedIOException && it !is SocketTimeoutException) }
 +        }
 +    }
@@ -287,7 +293,7 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamReposi
          onAlternateAudio: ((NewFormatEntity) -> Unit)?,
      ): Flow<String?> =
          flow {
-@@ -170,6 +172,34 @@
+@@ -170,6 +172,35 @@
                          response.streamingData?.adaptiveFormats?.filter { it.url.isNullOrEmpty().not() }
                              ?: emptyList(),
                      )
@@ -301,6 +307,7 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamReposi
 +                                    videoId, item.itag, item.contentLength, item.mimeType, item.url,
 +                                ) == true
 +                        }
++                        Logger.d("Stream", if (audio == null) "Recovery unavailable" else "Recovery AAC selected")
 +                        emit(audio?.url)
 +                        return@onSuccess
 +                    }
