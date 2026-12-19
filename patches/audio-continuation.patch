@@ -156,6 +156,139 @@ new file mode 100644
 +    videoId == id && itag == 251 && mimeType == "audio/webm" &&
 +        formatTag == 140 && size != null && size > 0L && url?.startsWith("https://") == true &&
 +        type.substringBefore(';').trim() == "audio/mp4" && type.contains("mp4a")
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
+new file mode 100644
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
+@@ -0,0 +1,128 @@
++package com.maxrave.media3.service.mediasourcefactory
++
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.DataSource
++import androidx.media3.datasource.DataSpec
++import com.maxrave.common.MERGING_DATA_TYPE
++import java.io.EOFException
++import java.net.ProtocolException
++
++/**
++ * One logical load, one cache writer and one extractor. Limit the requested HTTP
++ * range, never the number of bytes presented to the progressive extractor.
++ */
++@UnstableApi
++internal class AudioWindows(
++    private val source: DataSource,
++    private val debug: Boolean = false,
++    private val eligible: (DataSpec) -> Boolean = { spec ->
++        spec.uri.scheme == "https" && PlaybackNetworkPolicy.isMediaCdn(spec.uri.host.orEmpty())
++    },
++) : DataSource by source {
++    private var original: DataSpec? = null
++    private var total = 0L
++    private var remaining = 0L
++    private var consumed = 0L
++    private var inWindow = 0L
++    private var ranged = false
++
++    override fun open(dataSpec: DataSpec): Long {
++        ranged = false
++        original = null
++        val key = dataSpec.key
++        if (key.isNullOrBlank() || key.startsWith(MERGING_DATA_TYPE.VIDEO) ||
++            dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET || !eligible(dataSpec)
++        ) return source.open(dataSpec)
++        val uri = dataSpec.uri
++        val tag = uri.getQueryParameter("itag")
++        if (tag != "251" && tag != "140" && tag != "250") return source.open(dataSpec)
++        total = uri.getQueryParameter("clen")?.toLongOrNull() ?: return source.open(dataSpec)
++        if (total <= WINDOW || dataSpec.position >= total) return source.open(dataSpec)
++        val available = total - dataSpec.position
++        remaining = if (dataSpec.length < 0L) available else minOf(available, dataSpec.length)
++        if (remaining <= WINDOW) return source.open(dataSpec)
++        // The app sometimes appends its own full-file range. Drop only that exact
++        // suffix before Media3 supplies Range. Preserve every server-provided parameter.
++        val address = uri.toString().removeSuffix("&range=0-$total")
++        val clean = if (address == uri.toString()) dataSpec else dataSpec.withUri(android.net.Uri.parse(address))
++        if (clean.uri.getQueryParameter("range") != null) return source.open(dataSpec)
++        original = clean
++        consumed = 0L
++        val logicalLength = remaining
++        if (!openNext(clean)) {
++            // A server ignoring Range must not turn a partial local read into EOF.
++            source.close()
++            original = null
++            return source.open(dataSpec)
++        }
++        ranged = true
++        return logicalLength
++    }
++
++    private fun openNext(spec: DataSpec): Boolean {
++        inWindow = minOf(WINDOW, remaining)
++        var part = spec.subrange(consumed, inWindow)
++        if (consumed > 0L && part.httpRequestHeaders.isNotEmpty()) {
++            part = part.buildUpon().setHttpRequestHeaders(
++                part.httpRequestHeaders.filterKeys { !it.equals("X-Simp-Open-Millis", true) },
++            ).build()
++        }
++        source.open(part.withAdditionalHeaders(mapOf(WINDOW_CALL to "1")))
++        val header = source.responseHeaders.entries
++            .firstOrNull { it.key.equals("Content-Range", true) }?.value?.firstOrNull() ?: return false
++        val match = RANGE.matchEntire(header.trim()) ?: throw ProtocolException("Malformed audio range")
++        val (start, end, size) = match.destructured
++        if (start.toLongOrNull() != part.position || end.toLongOrNull() != part.position + inWindow - 1 ||
++            size.toLongOrNull() != total
++        ) throw ProtocolException("Inconsistent audio range")
++        if (debug) android.util.Log.d("SimpPlayback", "window at=${part.position} size=$inWindow total=$total")
++        return true
++    }
++
++    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
++        if (!ranged) return source.read(buffer, offset, length)
++        if (length == 0) return 0
++        if (remaining == 0L) return -1
++        if (inWindow == 0L) {
++            source.close()
++            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Audio cancelled")
++            if (!openNext(checkNotNull(original))) throw ProtocolException("Missing audio range")
++        }
++        val n = source.read(buffer, offset, minOf(length.toLong(), inWindow).toInt())
++        if (n < 0) throw EOFException("Incomplete audio range")
++        consumed += n
++        remaining -= n
++        inWindow -= n
++        return n
++    }
++
++    override fun close() {
++        original = null
++        ranged = false
++        source.close()
++    }
++
++    companion object {
++        const val WINDOW = 1024L * 1024L
++        private val RANGE = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
++
++        // The factory consumes this private flag before OkHttp sees the request.
++        // Each validated audio range gets a separate connection pool, including
++        // when there are concurrent preloads. Share dispatcher, proxy and TLS policy.
++        private const val WINDOW_CALL = "X-Simp-Window"
++
++        fun calls(client: okhttp3.OkHttpClient): okhttp3.Call.Factory = object : okhttp3.Call.Factory {
++            override fun newCall(request: okhttp3.Request): okhttp3.Call {
++                if (request.header(WINDOW_CALL) == null) return client.newCall(request)
++                val clean = request.newBuilder().removeHeader(WINDOW_CALL).build()
++                val single = client.newBuilder()
++                    .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
++                    .build()
++                return single.newCall(clean)
++            }
++        }
++
++        fun factory(upstream: DataSource.Factory, debug: Boolean) =
++            DataSource.Factory { AudioWindows(upstream.createDataSource(), debug) }
++    }
++}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 --- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
@@ -368,6 +501,24 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
          ).setCacheWriteDataSinkFactory(null)
          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
  
+@@ -532,7 +600,7 @@
+     DefaultDataSource.Factory(
+         context,
+         OkHttpDataSource.Factory(
+-            OkHttpClient
++            AudioWindows.calls(OkHttpClient
+                 .Builder()
+                 .connectTimeout(PlaybackNetworkPolicy.CONNECT_MS, TimeUnit.MILLISECONDS)
+                 .readTimeout(PlaybackNetworkPolicy.READ_MS, TimeUnit.MILLISECONDS)
+@@ -543,7 +611,7 @@
+                         eventListenerFactory { MediaCallTrace() }
+                     }
+                 }
+-                .build().withMediaHandshakeTimeout(),
++                .build().withMediaHandshakeTimeout()),
+         ),
+     )
+ 
 diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
 --- a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
 +++ b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
@@ -428,120 +579,3 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamReposi
                      val videoFormat =
                          formatList.find { it.itag == videoItag }
                              ?: formatList.find { it.itag == ITAG.VIDEO_720P }
-diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
-new file mode 100644
---- /dev/null
-+++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
-@@ -0,0 +1,112 @@
-+package com.maxrave.media3.service.mediasourcefactory
-+
-+import androidx.media3.common.util.UnstableApi
-+import androidx.media3.datasource.DataSource
-+import androidx.media3.datasource.DataSpec
-+import com.maxrave.common.MERGING_DATA_TYPE
-+import java.io.EOFException
-+import java.net.ProtocolException
-+
-+/**
-+ * One logical load, one cache writer and one extractor. Limit the requested HTTP
-+ * range, never the number of bytes presented to the progressive extractor.
-+ */
-+@UnstableApi
-+internal class AudioWindows(
-+    private val source: DataSource,
-+    private val debug: Boolean = false,
-+    private val eligible: (DataSpec) -> Boolean = { spec ->
-+        spec.uri.scheme == "https" && PlaybackNetworkPolicy.isMediaCdn(spec.uri.host.orEmpty())
-+    },
-+) : DataSource by source {
-+    private var original: DataSpec? = null
-+    private var total = 0L
-+    private var remaining = 0L
-+    private var consumed = 0L
-+    private var inWindow = 0L
-+    private var ranged = false
-+
-+    override fun open(dataSpec: DataSpec): Long {
-+        ranged = false
-+        original = null
-+        val key = dataSpec.key
-+        if (key.isNullOrBlank() || key.startsWith(MERGING_DATA_TYPE.VIDEO) ||
-+            dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET || !eligible(dataSpec)
-+        ) return source.open(dataSpec)
-+        val uri = dataSpec.uri
-+        val tag = uri.getQueryParameter("itag")
-+        if (tag != "251" && tag != "140" && tag != "250") return source.open(dataSpec)
-+        total = uri.getQueryParameter("clen")?.toLongOrNull() ?: return source.open(dataSpec)
-+        if (total <= WINDOW || dataSpec.position >= total) return source.open(dataSpec)
-+        val available = total - dataSpec.position
-+        remaining = if (dataSpec.length < 0L) available else minOf(available, dataSpec.length)
-+        if (remaining <= WINDOW) return source.open(dataSpec)
-+        // The app sometimes appends its own full-file range. Drop only that exact
-+        // suffix before Media3 supplies Range. Preserve every server-provided parameter.
-+        val address = uri.toString().removeSuffix("&range=0-$total")
-+        val clean = if (address == uri.toString()) dataSpec else dataSpec.withUri(android.net.Uri.parse(address))
-+        if (clean.uri.getQueryParameter("range") != null) return source.open(dataSpec)
-+        original = clean
-+        consumed = 0L
-+        val logicalLength = remaining
-+        if (!openNext(clean)) {
-+            // A server ignoring Range must not turn a partial local read into EOF.
-+            source.close()
-+            original = null
-+            return source.open(dataSpec)
-+        }
-+        ranged = true
-+        return logicalLength
-+    }
-+
-+    private fun openNext(spec: DataSpec): Boolean {
-+        inWindow = minOf(WINDOW, remaining)
-+        var part = spec.subrange(consumed, inWindow)
-+        if (consumed > 0L && part.httpRequestHeaders.isNotEmpty()) {
-+            part = part.buildUpon().setHttpRequestHeaders(
-+                part.httpRequestHeaders.filterKeys { !it.equals("X-Simp-Open-Millis", true) },
-+            ).build()
-+        }
-+        source.open(part)
-+        val header = source.responseHeaders.entries
-+            .firstOrNull { it.key.equals("Content-Range", true) }?.value?.firstOrNull() ?: return false
-+        val match = RANGE.matchEntire(header.trim()) ?: throw ProtocolException("Malformed audio range")
-+        val (start, end, size) = match.destructured
-+        if (start.toLongOrNull() != part.position || end.toLongOrNull() != part.position + inWindow - 1 ||
-+            size.toLongOrNull() != total
-+        ) throw ProtocolException("Inconsistent audio range")
-+        if (debug) android.util.Log.d("SimpPlayback", "window at=${part.position} size=$inWindow total=$total")
-+        return true
-+    }
-+
-+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-+        if (!ranged) return source.read(buffer, offset, length)
-+        if (length == 0) return 0
-+        if (remaining == 0L) return -1
-+        if (inWindow == 0L) {
-+            source.close()
-+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Audio cancelled")
-+            if (!openNext(checkNotNull(original))) throw ProtocolException("Missing audio range")
-+        }
-+        val n = source.read(buffer, offset, minOf(length.toLong(), inWindow).toInt())
-+        if (n < 0) throw EOFException("Incomplete audio range")
-+        consumed += n
-+        remaining -= n
-+        inWindow -= n
-+        return n
-+    }
-+
-+    override fun close() {
-+        original = null
-+        ranged = false
-+        source.close()
-+    }
-+
-+    companion object {
-+        const val WINDOW = 1024L * 1024L
-+        private val RANGE = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
-+
-+        fun factory(upstream: DataSource.Factory, debug: Boolean) =
-+            DataSource.Factory { AudioWindows(upstream.createDataSource(), debug) }
-+    }
-+}

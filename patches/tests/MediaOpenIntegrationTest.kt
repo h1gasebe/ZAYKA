@@ -1050,7 +1050,7 @@ class MediaOpenIntegrationTest {
         val requests = ConcurrentLinkedQueue<String>()
         val network = OkHttpClient.Builder().retryOnConnectionFailure(false)
             .readTimeout(3, TimeUnit.SECONDS).build()
-        val source = AudioWindows(OkHttpDataSource.Factory(network).createDataSource()) { true }
+        val source = AudioWindows(OkHttpDataSource.Factory(AudioWindows.calls(network)).createDataSource()) { true }
         val totalCalls = if (corrupt || unsupported) 2 else ((wanted + AudioWindows.WINDOW - 1) / AudioWindows.WINDOW).toInt()
         ServerSocket(0, 3, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5000
@@ -1063,6 +1063,7 @@ class MediaOpenIntegrationTest {
                         while (true) {
                             val line = reader.readLine() ?: break
                             if (line.isEmpty()) break
+                            check(!line.startsWith("X-Simp-Window:", true))
                             if (line.startsWith("Range:", true)) range = line.substringAfter(":").trim()
                         }
                         requests.add(range)
@@ -1120,6 +1121,55 @@ class MediaOpenIntegrationTest {
             } finally {
                 source.close()
                 network.connectionPool.evictAll()
+            }
+        }
+    }
+
+    @Test fun privateWindowFlagIsStrippedAndOnlyWindowCallsUseNewSockets() {
+        val ports = ConcurrentLinkedQueue<Int>()
+        val network = OkHttpClient.Builder().retryOnConnectionFailure(false)
+            .readTimeout(2, TimeUnit.SECONDS).build()
+        val factory = AudioWindows.calls(network)
+        val accepted = ConcurrentLinkedQueue<java.net.Socket>()
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 4000
+            val peer = thread(isDaemon = true) {
+                repeat(3) { index ->
+                    val socket = server.accept()
+                    accepted.add(socket)
+                    val reader = socket.getInputStream().bufferedReader()
+                    socket.soTimeout = 3000
+                    repeat(if (index == 0) 2 else 1) {
+                        check(reader.readLine().startsWith("GET "))
+                        while (true) {
+                            val line = reader.readLine() ?: error("No headers")
+                            if (line.isEmpty()) break
+                            check(!line.startsWith("X-Simp-Window:", true))
+                        }
+                        ports.add(socket.port)
+                        socket.getOutputStream().write(
+                            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx".toByteArray(),
+                        )
+                    }
+                }
+            }
+            try {
+                repeat(4) { i ->
+                    val builder = okhttp3.Request.Builder().url("http://127.0.0.1:" + server.localPort + "/audio")
+                    if (i >= 2) builder.header("X-Simp-Window", "1")
+                    val call = factory.newCall(builder.build())
+                    assertNull(call.request().header("X-Simp-Window"))
+                    call.execute().use { assertEquals("x", it.body!!.string()) }
+                }
+                peer.join(2000)
+                assertFalse(peer.isAlive)
+                assertEquals(4, ports.size)
+                assertEquals(ports.elementAt(0), ports.elementAt(1))
+                assertEquals(3, ports.toSet().size)
+                println("MEDIA_TEST windows ordinary=2 sockets=1 isolated=2 sockets=2 marker=false")
+            } finally {
+                network.connectionPool.evictAll()
+                accepted.forEach { it.close() }
             }
         }
     }
