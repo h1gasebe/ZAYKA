@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - fix/android-stream-reliability
+      - codex/audio-continuation-95
 
 permissions:
   contents: read
