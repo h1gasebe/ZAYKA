@@ -28,4 +28,15 @@ class AudioIdentityTest {
         assertFalse(eligible(id = "another"))
         assertFalse(eligible(revision = "8"))
     }
+
+    @Test fun newPeriodOnlyUsesMatchingTrackAndAac() {
+        fun accept(key: String = "test", tag: Int = 140, length: Long? = 567L, url: String? = "https://a.invalid/music") =
+            saved.canRecoverWithAac(key, tag, length, "audio/mp4; codecs=\"mp4a.40.2\"", url)
+        assertTrue(accept())
+        assertFalse(accept(key = "other"))
+        assertFalse(accept(tag = 251))
+        assertFalse(accept(length = null))
+        assertFalse(accept(url = null))
+        assertFalse(saved.copy(itag = 140).canRecoverWithAac("test", 140, 123, "audio/mp4; codecs=mp4a", "https://a.invalid/music"))
+    }
 }

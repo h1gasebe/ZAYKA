@@ -1,169 +1,8 @@
-diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
---- a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
-+++ b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
-@@ -26,6 +26,7 @@
-         muxed: Boolean = false, // m3u8 or mp4 (both contain audio and video)
-         audioMimeType: String? = null, // Optional decoder capability, e.g. audio/mp4 on AVFoundation
-         reportUnavailable: Boolean = false,
-+        pinnedAudio: NewFormatEntity? = null,
-         onAlternateAudio: ((NewFormatEntity) -> Unit)? = null,
-     ): Flow<String?>
- 
-diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
---- a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
-+++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
-@@ -96,6 +96,7 @@
-         muxed: Boolean,
-         audioMimeType: String?,
-         reportUnavailable: Boolean,
-+        pinnedAudio: NewFormatEntity?,
-         onAlternateAudio: ((NewFormatEntity) -> Unit)?,
-     ): Flow<String?> =
-         flow {
-@@ -170,6 +171,21 @@
-                         response.streamingData?.adaptiveFormats?.filter { it.url.isNullOrEmpty().not() }
-                             ?: emptyList(),
-                     )
-+                    // When a cache prefix exists, do not overwrite the saved format
-+                    // or choose another audio representation from the user's current settings.
-+                    if (pinnedAudio != null) {
-+                        val match = formatList.firstOrNull { item ->
-+                            val link = item.url ?: return@firstOrNull false
-+                            !isVideo && !isDownloading && !muxed && item.isAudio &&
-+                                response.videoDetails?.videoId == videoId &&
-+                                pinnedAudio.matchesContinuation(
-+                                    videoId, item.itag, item.contentLength, item.mimeType, item.audioSampleRate, link,
-+                                )
-+                        }
-+                        // Let Media3 send the requested byte range, without appending range=0-...
-+                        emit(match?.url)
-+                        return@onSuccess
-+                    }
-                     val videoFormat =
-                         formatList.find { it.itag == videoItag }
-                             ?: formatList.find { it.itag == ITAG.VIDEO_720P }
-diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentity.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentity.kt
-new file mode 100644
---- /dev/null
-+++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentity.kt
-@@ -0,0 +1,22 @@
-+package com.maxrave.data.repository
-+
-+import com.maxrave.domain.data.entities.NewFormatEntity
-+
-+/** A partially cached track must never switch encoding, bitrate variant or file revision. */
-+internal fun NewFormatEntity.matchesContinuation(
-+    id: String,
-+    formatTag: Int,
-+    size: Long?,
-+    type: String,
-+    rate: Int?,
-+    candidate: String,
-+): Boolean {
-+    if (videoId != id || itag != formatTag || size == null || size <= 0L || size != contentLength) return false
-+    if (!candidate.startsWith("https://") || !type.startsWith("audio/")) return false
-+    if (type.substringBefore(';').trim() != mimeType || rate != sampleRate) return false
-+    val codec = type.substringAfter("codecs=", "").trim(' ', '"', '\'')
-+    if (codec.isEmpty() || codec != codecs) return false
-+    fun revision(url: String?) = url?.substringAfter('?', "")?.split('&')
-+        ?.firstOrNull { it.startsWith("lmt=") }?.substringAfter('=')
-+    return revision(audioUrl) == revision(candidate)
-+}
-diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
---- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-+++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-@@ -17,6 +17,7 @@
- import androidx.media3.database.DatabaseProvider
- import androidx.media3.database.StandaloneDatabaseProvider
- import com.maxrave.media3.service.mediasourcefactory.FirstAudioSource
-+import com.maxrave.media3.service.mediasourcefactory.AudioContinuation
- import com.maxrave.media3.service.mediasourcefactory.AudioHeaderDeadline
- import androidx.media3.datasource.DataSource
- import androidx.media3.datasource.DataSpec
-@@ -263,7 +264,7 @@
-     }
- 
- @UnstableApi
--private fun provideResolvingDataSourceFactory(
-+internal fun provideResolvingDataSourceFactory(
-     cacheDataSourceFactory: CacheDataSource.Factory,
-     downloadCache: SimpleCache,
-     playerCache: SimpleCache,
-@@ -275,17 +276,21 @@
-         downloadCache.getCachedSpans(key).isEmpty()
-     return DataSource.Factory {
-         val audio = FirstAudioSource(cacheDataSourceFactory.createDataSource(), ::empty)
--        ResolvingDataSource(audio) resolve@{ dataSpec ->
-+        val continuation = AudioContinuation(audio)
-+        ResolvingDataSource(continuation) resolve@{ dataSpec ->
-             audio.alternate = null
-             audio.refresh = null
-             val mediaId = dataSpec.key ?: throw ResolutionFailed()
-+            val failedUri = continuation.takeFailure(mediaId, dataSpec.position)
-             val isVideo = mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)
-             val videoId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-             if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
- 
--            // subrange takes an offset relative to the request, not uriPositionOffset. Never
--            // expand a short range or allow a cache-only open to outlive the chunk we checked.
--            val chunk = dataSpec.subrange(0L, PlaybackNetworkPolicy.chunkSize(dataSpec.length, 5L * 1024 * 1024))
-+            // A progressive audio extractor treats a bounded source's EOF as the end of
-+            // the item. Preserve a requested range, including an open-ended continuation.
-+            val chunk = if (isVideo) {
-+                dataSpec.subrange(0L, PlaybackNetworkPolicy.chunkSize(dataSpec.length, 5L * 1024 * 1024))
-+            } else dataSpec
-             if (downloadCache.isFullyCached(mediaId, dataSpec.position) ||
-                 playerCache.isFullyCached(mediaId, dataSpec.position)
-             ) {
-@@ -312,6 +317,26 @@
-                             ))
-                         }?.let {
-                             if (isVideo) it.videoUrl else it.audioUrl
-+                        }
-+                        if (!cleanStart && !isVideo && format != null && (failedUri != null || !empty(mediaId))) {
-+                            val retryOldAddress = failedUri != null && cached != null &&
-+                                (failedUri == cached || failedUri.startsWith("$cached&cpn=") ||
-+                                    failedUri.startsWith("$cached&range=0-"))
-+                            if (retryOldAddress || cached.isNullOrBlank()) {
-+                                val renewed = withTimeoutOrNull(PlaybackNetworkPolicy.READ_MS / 2) {
-+                                    streamRepository.getStream(
-+                                        dataStoreManager,
-+                                        videoId,
-+                                        isDownloading = false,
-+                                        isVideo = false,
-+                                        reportUnavailable = true,
-+                                        pinnedAudio = format,
-+                                    ).lastOrNull()
-+                                }
-+                                // A healthy cached address remains the bounded fallback when
-+                                // the refresh is inconclusive. An expired one is never revived.
-+                                return@withTimeoutOrNull renewed?.takeIf { it.isNotBlank() } ?: cached
-+                            }
-                         }
-                         suspend fun selectBackup(aac: com.maxrave.domain.data.entities.NewFormatEntity): String? {
-                             val link = aac.audioUrl ?: return null
-diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
---- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
-+++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
-@@ -52,7 +52,12 @@
-         if (opening && event.bytesLoaded == 0L && http != null && http.dataSpec.position == 0L &&
-             status in setOf(502, 503, 504) && loadErrorInfo.errorCount >= 2
-         ) PlaybackNetworkPolicy.rememberStall(http.dataSpec.uri.toString())
--        if (PlaybackNetworkPolicy.spentOpenBudget(opening, event.bytesLoaded, event.loadDurationMs)) {
-+        // A nonzero HTTP range can be the first network access after a cached prefix.
-+        // Permit the ordinary first loader retry, never a second retry or a fresh start.
-+        val continuing = opening && http != null && http.dataSpec.position > 0L &&
-+            http.dataSpec.key?.startsWith(com.maxrave.common.MERGING_DATA_TYPE.VIDEO) == false &&
-+            AudioContinuation.recoverable(http)
-+        if (!continuing && PlaybackNetworkPolicy.spentOpenBudget(opening, event.bytesLoaded, event.loadDurationMs)) {
-             if (http != null && status == null && http.dataSpec.position == 0L &&
-                 chain.any { it is java.net.SocketTimeoutException }
-             ) PlaybackNetworkPolicy.rememberStall(http.dataSpec.uri.toString())
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioContinuation.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioContinuation.kt
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioContinuation.kt
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,95 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -232,6 +71,19 @@ new file mode 100644
 +    }
 +
 +    companion object {
++        const val AAC_RECOVERY = "RecoveryAAC/"
++
++        fun canRestart(error: Throwable, mediaId: String, positionMs: Long): Boolean {
++            if (positionMs <= 0L || mediaId.isBlank() || mediaId.startsWith(AAC_RECOVERY)) return false
++            val chain = generateSequence(error) { it.cause }.take(12)
++            if (chain.any { it is AudioOpenExhausted || it is SSLException ||
++                (it is InterruptedIOException && it !is SocketTimeoutException)
++            }) return false
++            val http = chain.filterIsInstance<HttpDataSource.HttpDataSourceException>().firstOrNull()
++                ?: return false
++            return http.dataSpec.key == mediaId && recoverable(http)
++        }
++
 +        fun recoverable(e: HttpDataSource.HttpDataSourceException): Boolean {
 +            if (e.type != HttpDataSource.HttpDataSourceException.TYPE_OPEN &&
 +                e.type != HttpDataSource.HttpDataSourceException.TYPE_READ
@@ -246,3 +98,283 @@ new file mode 100644
 +        }
 +    }
 +}
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentity.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentity.kt
+new file mode 100644
+--- /dev/null
++++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentity.kt
+@@ -0,0 +1,33 @@
++package com.maxrave.data.repository
++
++import com.maxrave.domain.data.entities.NewFormatEntity
++
++/** A partially cached track must never switch encoding, bitrate variant or file revision. */
++internal fun NewFormatEntity.matchesContinuation(
++    id: String,
++    formatTag: Int,
++    size: Long?,
++    type: String,
++    rate: Int?,
++    candidate: String,
++): Boolean {
++    if (videoId != id || itag != formatTag || size == null || size <= 0L || size != contentLength) return false
++    if (!candidate.startsWith("https://") || !type.startsWith("audio/")) return false
++    if (type.substringBefore(';').trim() != mimeType || rate != sampleRate) return false
++    val codec = type.substringAfter("codecs=", "").trim(' ', '"', '\'')
++    if (codec.isEmpty() || codec != codecs) return false
++    fun revision(url: String?) = url?.substringAfter('?', "")?.split('&')
++        ?.firstOrNull { it.startsWith("lmt=") }?.substringAfter('=')
++    return revision(audioUrl) == revision(candidate)
++}
++
++internal fun NewFormatEntity.canRecoverWithAac(
++    id: String,
++    formatTag: Int,
++    size: Long?,
++    type: String,
++    url: String?,
++): Boolean =
++    videoId == id && itag == 251 && mimeType == "audio/webm" &&
++        formatTag == 140 && size != null && size > 0L && url?.startsWith("https://") == true &&
++        type.substringBefore(';').trim() == "audio/mp4" && type.contains("mp4a")
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
+@@ -52,7 +52,12 @@
+         if (opening && event.bytesLoaded == 0L && http != null && http.dataSpec.position == 0L &&
+             status in setOf(502, 503, 504) && loadErrorInfo.errorCount >= 2
+         ) PlaybackNetworkPolicy.rememberStall(http.dataSpec.uri.toString())
+-        if (PlaybackNetworkPolicy.spentOpenBudget(opening, event.bytesLoaded, event.loadDurationMs)) {
++        // A nonzero HTTP range can be the first network access after a cached prefix.
++        // Permit the ordinary first loader retry, never a second retry or a fresh start.
++        val continuing = opening && http != null && http.dataSpec.position > 0L &&
++            http.dataSpec.key?.startsWith(com.maxrave.common.MERGING_DATA_TYPE.VIDEO) == false &&
++            AudioContinuation.recoverable(http)
++        if (!continuing && PlaybackNetworkPolicy.spentOpenBudget(opening, event.bytesLoaded, event.loadDurationMs)) {
+             if (http != null && status == null && http.dataSpec.position == 0L &&
+                 chain.any { it is java.net.SocketTimeoutException }
+             ) PlaybackNetworkPolicy.rememberStall(http.dataSpec.uri.toString())
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
+@@ -17,6 +17,7 @@
+ import androidx.media3.database.DatabaseProvider
+ import androidx.media3.database.StandaloneDatabaseProvider
+ import com.maxrave.media3.service.mediasourcefactory.FirstAudioSource
++import com.maxrave.media3.service.mediasourcefactory.AudioContinuation
+ import com.maxrave.media3.service.mediasourcefactory.AudioHeaderDeadline
+ import androidx.media3.datasource.DataSource
+ import androidx.media3.datasource.DataSpec
+@@ -263,7 +264,7 @@
+     }
+ 
+ @UnstableApi
+-private fun provideResolvingDataSourceFactory(
++internal fun provideResolvingDataSourceFactory(
+     cacheDataSourceFactory: CacheDataSource.Factory,
+     downloadCache: SimpleCache,
+     playerCache: SimpleCache,
+@@ -275,17 +276,58 @@
+         downloadCache.getCachedSpans(key).isEmpty()
+     return DataSource.Factory {
+         val audio = FirstAudioSource(cacheDataSourceFactory.createDataSource(), ::empty)
+-        ResolvingDataSource(audio) resolve@{ dataSpec ->
++        val continuation = AudioContinuation(audio)
++        var recoveryUrl: String? = null
++        var recoveryKey: String? = null
++        ResolvingDataSource(continuation) resolve@{ dataSpec ->
+             audio.alternate = null
+             audio.refresh = null
+             val mediaId = dataSpec.key ?: throw ResolutionFailed()
++            val failedUri = continuation.takeFailure(mediaId, dataSpec.position)
++            if (mediaId.startsWith(AudioContinuation.AAC_RECOVERY)) {
++                val original = mediaId.removePrefix(AudioContinuation.AAC_RECOVERY)
++                if (original.isBlank() || LiveStreamRegistry.isLive(original)) throw ResolutionFailed()
++                if (recoveryKey?.startsWith("$mediaId/") == false) {
++                    recoveryKey = null
++                    recoveryUrl = null
++                }
++                val alternate = recoveryUrl ?: try {
++                    runBlocking(Dispatchers.IO) {
++                        withTimeoutOrNull(PlaybackNetworkPolicy.RESOLVE_MS) {
++                            val saved = streamRepository.getNewFormat(original).lastOrNull()
++                                ?: return@withTimeoutOrNull null
++                            if (saved.videoId != original || saved.itag != 251) return@withTimeoutOrNull null
++                            streamRepository.getStream(
++                                dataStoreManager,
++                                original,
++                                isDownloading = false,
++                                isVideo = false,
++                                reportUnavailable = true,
++                                pinnedAudio = saved,
++                                recoveryAac = true,
++                            ).lastOrNull()
++                        }
++                    }
++                } catch (unavailable: com.maxrave.domain.repository.TrackUnavailable) {
++                    throw ResolutionFailed(unavailable)
++                } catch (cancelled: InterruptedException) {
++                    Thread.currentThread().interrupt()
++                    throw InterruptedIOException("Audio recovery cancelled").apply { initCause(cancelled) }
++                }
++                if (alternate.isNullOrBlank() || LiveStreamRegistry.isLive(original)) throw ResolutionFailed()
++                recoveryUrl = alternate
++                val isolated = recoveryKey ?: (mediaId + "/" + java.util.UUID.randomUUID()).also { recoveryKey = it }
++                return@resolve dataSpec.buildUpon().setUri(alternate.toUri()).setKey(isolated).build()
++            }
+             val isVideo = mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)
+             val videoId = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+             if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
+ 
+-            // subrange takes an offset relative to the request, not uriPositionOffset. Never
+-            // expand a short range or allow a cache-only open to outlive the chunk we checked.
+-            val chunk = dataSpec.subrange(0L, PlaybackNetworkPolicy.chunkSize(dataSpec.length, 5L * 1024 * 1024))
++            // A progressive audio extractor treats a bounded source's EOF as the end of
++            // the item. Preserve a requested range, including an open-ended continuation.
++            val chunk = if (isVideo) {
++                dataSpec.subrange(0L, PlaybackNetworkPolicy.chunkSize(dataSpec.length, 5L * 1024 * 1024))
++            } else dataSpec
+             if (downloadCache.isFullyCached(mediaId, dataSpec.position) ||
+                 playerCache.isFullyCached(mediaId, dataSpec.position)
+             ) {
+@@ -312,6 +354,26 @@
+                             ))
+                         }?.let {
+                             if (isVideo) it.videoUrl else it.audioUrl
++                        }
++                        if (!cleanStart && !isVideo && format != null && (failedUri != null || !empty(mediaId))) {
++                            val retryOldAddress = failedUri != null && cached != null &&
++                                (failedUri == cached || failedUri.startsWith("$cached&cpn=") ||
++                                    failedUri.startsWith("$cached&range=0-"))
++                            if (retryOldAddress || cached.isNullOrBlank()) {
++                                val renewed = withTimeoutOrNull(PlaybackNetworkPolicy.READ_MS / 2) {
++                                    streamRepository.getStream(
++                                        dataStoreManager,
++                                        videoId,
++                                        isDownloading = false,
++                                        isVideo = false,
++                                        reportUnavailable = true,
++                                        pinnedAudio = format,
++                                    ).lastOrNull()
++                                }
++                                // A healthy cached address remains the bounded fallback when
++                                // the refresh is inconclusive. An expired one is never revived.
++                                return@withTimeoutOrNull renewed?.takeIf { it.isNotBlank() } ?: cached
++                            }
+                         }
+                         suspend fun selectBackup(aac: com.maxrave.domain.data.entities.NewFormatEntity): String? {
+                             val link = aac.audioUrl ?: return null
+diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
+--- a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
++++ b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
+@@ -26,6 +26,8 @@
+         muxed: Boolean = false, // m3u8 or mp4 (both contain audio and video)
+         audioMimeType: String? = null, // Optional decoder capability, e.g. audio/mp4 on AVFoundation
+         reportUnavailable: Boolean = false,
++        pinnedAudio: NewFormatEntity? = null,
++        recoveryAac: Boolean = false,
+         onAlternateAudio: ((NewFormatEntity) -> Unit)? = null,
+     ): Flow<String?>
+ 
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
+--- a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamRepositoryImpl.kt
+@@ -96,6 +96,8 @@
+         muxed: Boolean,
+         audioMimeType: String?,
+         reportUnavailable: Boolean,
++        pinnedAudio: NewFormatEntity?,
++        recoveryAac: Boolean,
+         onAlternateAudio: ((NewFormatEntity) -> Unit)?,
+     ): Flow<String?> =
+         flow {
+@@ -170,6 +172,34 @@
+                         response.streamingData?.adaptiveFormats?.filter { it.url.isNullOrEmpty().not() }
+                             ?: emptyList(),
+                     )
++                    // Only a new extractor with its own cache key may use an alternate
++                    // encoding after some of the primary representation has been consumed.
++                    if (recoveryAac) {
++                        val audio = formatList.firstOrNull { item ->
++                            !isVideo && !isDownloading && !muxed && item.isAudio &&
++                                response.videoDetails?.videoId == videoId &&
++                                pinnedAudio?.canRecoverWithAac(
++                                    videoId, item.itag, item.contentLength, item.mimeType, item.url,
++                                ) == true
++                        }
++                        emit(audio?.url)
++                        return@onSuccess
++                    }
++                    // When a cache prefix exists, do not overwrite the saved format
++                    // or choose another audio representation from the user's current settings.
++                    if (pinnedAudio != null) {
++                        val match = formatList.firstOrNull { item ->
++                            val link = item.url ?: return@firstOrNull false
++                            !isVideo && !isDownloading && !muxed && item.isAudio &&
++                                response.videoDetails?.videoId == videoId &&
++                                pinnedAudio.matchesContinuation(
++                                    videoId, item.itag, item.contentLength, item.mimeType, item.audioSampleRate, link,
++                                )
++                        }
++                        // Let Media3 send the requested byte range, without appending range=0-...
++                        emit(match?.url)
++                        return@onSuccess
++                    }
+                     val videoFormat =
+                         formatList.find { it.itag == videoItag }
+                             ?: formatList.find { it.itag == ITAG.VIDEO_720P }
+diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
+@@ -51,6 +51,7 @@
+ import com.maxrave.media3.audio.EqualizerAudioProcessor
+ import com.maxrave.media3.audio.EqualizerCurve
+ import com.maxrave.media3.audio.SleepFadeAudioProcessor
++import com.maxrave.media3.service.mediasourcefactory.AudioContinuation
+ import com.maxrave.media3.service.mediasourcefactory.PlaybackNetworkPolicy
+ import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
+ import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
+@@ -2097,6 +2098,44 @@
+                         currentLoadJob === failedLoad && player === currentPlayer &&
+                             localCurrentMediaItemIndex == failedIndex && playlist.getOrNull(failedIndex)?.mediaId == currentVideoId &&
+                             !isCastActive
++                    val playingItem = player.currentMediaItem
++                    val originalKey = playingItem?.localConfiguration?.customCacheKey
++                    if (originalKey?.startsWith(AudioContinuation.AAC_RECOVERY) == true) {
++                        // This item has already used its one independent recovery. Never
++                        // re-enter the primary resolver or advance the queue after its failure.
++                        propagatePlayerError(error)
++                        return
++                    }
++                    val resumeMs = player.currentPosition.coerceAtLeast(0L)
++                    if (currentVideoId != null && playingItem != null && playingItem.mediaId == currentVideoId &&
++                        originalKey == currentVideoId && playingItem.mediaMetadata.description != MERGING_DATA_TYPE.VIDEO &&
++                        stillCurrent() && internalPlayWhenReady && !isCrossfading &&
++                        AudioContinuation.canRestart(error, currentVideoId, resumeMs)
++                    ) {
++                        coroutineScope.launch {
++                            // ExoPlayer finishes dispatching the failed period before we replace it.
++                            kotlinx.coroutines.yield()
++                            if (!stillCurrent() || player.currentMediaItem != playingItem ||
++                                player.playerError !== error || !internalPlayWhenReady || isCrossfading
++                            ) return@launch
++                            val retry = playingItem.buildUpon()
++                                .setCustomCacheKey(AudioContinuation.AAC_RECOVERY + currentVideoId)
++                                .build()
++                            try {
++                                if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
++                                    android.util.Log.d("SimpPlayback", "audio recovery atMs=$resumeMs")
++                                }
++                                // A new period and extractor, same track. Never append AAC to WebM.
++                                player.setMediaItem(retry, resumeMs)
++                                player.prepare()
++                                player.play()
++                            } catch (failure: Exception) {
++                                if (failure is CancellationException) throw failure
++                                if (stillCurrent()) propagatePlayerError(error)
++                            }
++                        }
++                        return
++                    }
+                     if (stillCurrent() && internalPlayWhenReady && !isCrossfading &&
+                         internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE && hasNextMediaItem()
+                     ) {

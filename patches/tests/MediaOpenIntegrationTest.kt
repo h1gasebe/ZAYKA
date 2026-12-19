@@ -881,4 +881,115 @@ class MediaOpenIntegrationTest {
     @Test fun rejected() = exercise(403)
     @Test fun limited() = exercise(429)
     @Test fun transient() = exercise(503)
+
+    @Test fun onlyTransientErrorsMayRestartAnActiveTrack() {
+        val spec = DataSpec.Builder().setUri("https://a.invalid/music")
+            .setKey("test").setPosition(80000L).build()
+        fun timeout(spec: DataSpec) = HttpDataSource.HttpDataSourceException(
+            SocketTimeoutException(), spec, androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            HttpDataSource.HttpDataSourceException.TYPE_READ,
+        )
+        assertTrue(AudioContinuation.canRestart(timeout(spec), "test", 1000))
+        assertFalse(AudioContinuation.canRestart(timeout(spec), "test", 0))
+        assertFalse(AudioContinuation.canRestart(timeout(spec), "other", 1000))
+        val retry = spec.buildUpon().setKey(AudioContinuation.AAC_RECOVERY + "test").build()
+        assertFalse(AudioContinuation.canRestart(timeout(retry), "test", 1000))
+        assertFalse(AudioContinuation.canRestart(java.io.InterruptedIOException(), "test", 1000))
+        assertFalse(AudioContinuation.canRestart(AudioOpenExhausted(timeout(spec)), "test", 1000))
+    }
+
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun activePlaybackRecoversAtItsTimestamp() = recoverActiveTrack(false)
+
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun failedAlternateDoesNotLoop() = recoverActiveTrack(true)
+
+    private fun recoverActiveTrack(failAlternate: Boolean) {
+        val app = RuntimeEnvironment.getApplication()
+        val settings = stub<DataStoreManager> { getter ->
+            if (getter == "getCrossfadeDuration") flowOf(0) else flowOf("FALSE")
+        }
+        val repository = stub<StreamRepository> { null }
+        val key = "test-audio"
+        val backup = AudioContinuation.AAC_RECOVERY + key
+        val primary = pcmWave(12)
+        val alternate = pcmWave(12, 1024)
+        val boundary = 44100 * 2 * 3 + 44
+        val calls = ConcurrentLinkedQueue<String>()
+        val source = DataSource.Factory {
+            val first = ByteArrayDataSource(primary)
+            val second = ByteArrayDataSource(alternate)
+            object : DataSource by first {
+                private lateinit var request: DataSpec
+                private var pos = 0L
+                private var alt = false
+                override fun open(dataSpec: DataSpec): Long {
+                    request = dataSpec
+                    pos = dataSpec.position
+                    alt = dataSpec.key == backup
+                    calls.add(dataSpec.key.orEmpty())
+                    if (alt && failAlternate) throw ResolutionFailed()
+                    return (if (alt) second else first).open(dataSpec)
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (alt) return second.read(buffer, offset, length)
+                    if (pos >= boundary) throw HttpDataSource.HttpDataSourceException(
+                        SocketTimeoutException(), request,
+                        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                        HttpDataSource.HttpDataSourceException.TYPE_READ,
+                    )
+                    val n = first.read(buffer, offset, minOf(length, boundary - pos.toInt()))
+                    if (n > 0) pos += n
+                    return n
+                }
+                override fun getUri() = (if (alt) second else first).uri
+                override fun close() { first.close(); second.close() }
+            }
+        }
+        val base = DefaultMediaSourceFactory(source).apply { setLoadErrorHandlingPolicy(policy) }
+        val factory = MergingMediaSourceFactory(base, base, settings, app, stub<Cache> { null })
+        val adapter = CrossfadeExoPlayerAdapter(
+            app, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate), settings,
+            factory, AudioAttributes.DEFAULT, repository, WaveformReader(app, source, repository),
+        )
+        val main = shadowOf(Looper.getMainLooper())
+        fun field(name: String) = adapter.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        try {
+            field("precacheEnabled").setBoolean(adapter, false)
+            listOf("first", key, "next").forEach { id ->
+                adapter.addMediaItem(GenericMediaItem(id, "https://a.invalid/$id", GenericMediaMetadata.EMPTY, id))
+            }
+            adapter.seekTo(1, 0)
+            var resumedAt = -1L
+            val before = System.nanoTime()
+            val until = before + TimeUnit.SECONDS.toNanos(16)
+            while (System.nanoTime() < until) {
+                main.idleFor(java.time.Duration.ofMillis(10))
+                val player = field("currentPlayer").get(adapter) as? ExoPlayer
+                if (field("internalState").get(adapter).toString() == "ERROR") break
+                if (player != null && player.currentMediaItem?.localConfiguration?.customCacheKey == backup &&
+                    player.isPlaying && calls.contains(backup)) {
+                    resumedAt = player.currentPosition
+                    break
+                }
+                Thread.sleep(6)
+            }
+            val state = field("internalState").get(adapter).toString()
+            println("MEDIA_TEST restart fail=$failAlternate opens=$calls position=$resumedAt state=$state index=" +
+                adapter.currentMediaItemIndex)
+            assertEquals(1, adapter.currentMediaItemIndex)
+            assertTrue(calls.first() == key)
+            assertTrue(calls.contains(backup))
+            assertTrue(calls.dropWhile { it == key }.all { it == backup })
+            if (failAlternate) {
+                assertEquals("ERROR", state)
+                assertEquals(1, calls.count { it == backup })
+            } else {
+                assertTrue("should retain the timestamp", resumedAt in 2000L..4000L)
+            }
+        } finally {
+            adapter.release()
+            main.idle()
+        }
+    }
 }
