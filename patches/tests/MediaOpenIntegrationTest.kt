@@ -917,7 +917,23 @@ class MediaOpenIntegrationTest {
     @Config(shadows = [ClockedPcmTrack::class])
     @Test fun failedAlternateDoesNotLoop() = recoverActiveTrack(true)
 
-    private fun recoverActiveTrack(failAlternate: Boolean) {
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun audioWithVideoArtworkReopensWithoutChangingFormats() =
+        recoverActiveTrack(false, true)
+
+    @Test fun retryRequiresRealForwardProgressAndHasACap() {
+        val budget = AudioContinuation.Progress()
+        assertFalse(budget.take(0L))
+        assertTrue(budget.take(124893L))
+        assertFalse(budget.take(124893L))
+        assertFalse(budget.take(124894L))
+        assertFalse(budget.take(1000L))
+        assertTrue(budget.take(253514L))
+        assertTrue(budget.take(310000L))
+        assertFalse(budget.take(450000L))
+    }
+
+    private fun recoverActiveTrack(failAlternate: Boolean, sameFormat: Boolean = false) {
         val app = RuntimeEnvironment.getApplication()
         val settings = stub<DataStoreManager> { getter ->
             if (getter == "getCrossfadeDuration") flowOf(0) else flowOf("FALSE")
@@ -929,7 +945,9 @@ class MediaOpenIntegrationTest {
         val alternate = pcmWave(12, 1024)
         val boundary = 44100 * 2 * 3 + 44
         val calls = ConcurrentLinkedQueue<String>()
+        val generations = java.util.concurrent.atomic.AtomicInteger()
         val source = DataSource.Factory {
+            val generation = generations.incrementAndGet()
             val first = ByteArrayDataSource(primary)
             val second = ByteArrayDataSource(alternate)
             object : DataSource by first {
@@ -946,6 +964,7 @@ class MediaOpenIntegrationTest {
                 }
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                     if (alt) return second.read(buffer, offset, length)
+                    if (sameFormat && generation > 1) return first.read(buffer, offset, length)
                     if (pos >= boundary) throw HttpDataSource.HttpDataSourceException(
                         SocketTimeoutException(), request,
                         androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
@@ -970,7 +989,8 @@ class MediaOpenIntegrationTest {
         try {
             field("precacheEnabled").setBoolean(adapter, false)
             listOf("first", key, "next").forEach { id ->
-                adapter.addMediaItem(GenericMediaItem(id, "https://a.invalid/$id", GenericMediaMetadata.EMPTY, id))
+                val art = if (sameFormat) GenericMediaMetadata(description = "Video") else GenericMediaMetadata.EMPTY
+                adapter.addMediaItem(GenericMediaItem(id, "https://a.invalid/$id", art, id))
             }
             adapter.seekTo(1, 0)
             var resumedAt = -1L
@@ -980,6 +1000,12 @@ class MediaOpenIntegrationTest {
                 main.idleFor(java.time.Duration.ofMillis(10))
                 val player = field("currentPlayer").get(adapter) as? ExoPlayer
                 if (field("internalState").get(adapter).toString() == "ERROR") break
+                if (sameFormat && player?.isPlaying == true && generations.get() >= 2 &&
+                    player.currentPosition > 3200L && calls.none { it == backup }
+                ) {
+                    resumedAt = player.currentPosition
+                    break
+                }
                 if (player != null && player.currentMediaItem?.localConfiguration?.customCacheKey == backup &&
                     player.isPlaying && calls.contains(backup)) {
                     resumedAt = player.currentPosition
@@ -988,10 +1014,16 @@ class MediaOpenIntegrationTest {
                 Thread.sleep(6)
             }
             val state = field("internalState").get(adapter).toString()
-            println("MEDIA_TEST restart fail=$failAlternate opens=$calls position=$resumedAt state=$state index=" +
+            println("MEDIA_TEST restart fail=$failAlternate same=$sameFormat opens=$calls position=$resumedAt state=$state index=" +
                 adapter.currentMediaItemIndex)
             assertEquals(1, adapter.currentMediaItemIndex)
             assertTrue(calls.first() == key)
+            if (sameFormat) {
+                assertTrue(calls.all { it == key })
+                assertTrue(generations.get() >= 2)
+                assertTrue("playback crossed the original boundary", resumedAt in 3200L..4300L)
+                return
+            }
             assertTrue(calls.contains(backup))
             assertTrue(calls.dropWhile { it == key }.all { it == backup })
             if (failAlternate) {

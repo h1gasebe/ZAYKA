@@ -2,7 +2,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioContinuation.kt
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,115 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -68,6 +68,20 @@ new file mode 100644
 +        val same = pendingKey == key && position in 1L..failedAt
 +        pendingKey = null
 +        return failed.takeIf { same }
++    }
++
++    // Owned by the active player listener. READY alone is not progress:
++    // replaying the same cached prefix must never replenish this allowance.
++    class Progress {
++        private var lastMs = -1L
++        private var opens = 0
++
++        fun take(positionMs: Long): Boolean {
++            if (positionMs <= 0L || opens >= 3 || (lastMs >= 0L && positionMs - lastMs < 30_000L)) return false
++            opens++
++            lastMs = positionMs
++            return true
++        }
 +    }
 +
 +    companion object {
@@ -142,6 +156,76 @@ new file mode 100644
 +    videoId == id && itag == 251 && mimeType == "audio/webm" &&
 +        formatTag == 140 && size != null && size > 0L && url?.startsWith("https://") == true &&
 +        type.substringBefore(';').trim() == "audio/mp4" && type.contains("mp4a")
+diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
+@@ -51,6 +51,7 @@
+ import com.maxrave.media3.audio.EqualizerAudioProcessor
+ import com.maxrave.media3.audio.EqualizerCurve
+ import com.maxrave.media3.audio.SleepFadeAudioProcessor
++import com.maxrave.media3.service.mediasourcefactory.AudioContinuation
+ import com.maxrave.media3.service.mediasourcefactory.PlaybackNetworkPolicy
+ import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
+ import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
+@@ -2011,6 +2012,7 @@
+         // Clean up old listener first
+         cleanupPlayerListenerInternal()
+ 
++        val progress = AudioContinuation.Progress()
+         val listener =
+             object : Player.Listener {
+                 override fun onPlaybackStateChanged(playbackState: Int) {
+@@ -2097,6 +2099,50 @@
+                         currentLoadJob === failedLoad && player === currentPlayer &&
+                             localCurrentMediaItemIndex == failedIndex && playlist.getOrNull(failedIndex)?.mediaId == currentVideoId &&
+                             !isCastActive
++                    val playingItem = player.currentMediaItem
++                    val originalKey = playingItem?.localConfiguration?.customCacheKey
++                    if (originalKey?.startsWith(AudioContinuation.AAC_RECOVERY) == true) {
++                        propagatePlayerError(error)
++                        return
++                    }
++                    val resumeMs = player.currentPosition.coerceAtLeast(0L)
++                    // Track metadata can say "Video" solely because of thumbnail dimensions.
++                    // Exclude actual merged playback, not audio-only playback of those items.
++                    val audioOnly = !isCurrentTrackVideo() && !isCurrentTrackLive()
++                    val sameKey = currentVideoId != null && playingItem?.mediaId == currentVideoId &&
++                        originalKey == currentVideoId
++                    val networkFailure = currentVideoId != null &&
++                        AudioContinuation.canRestart(error, currentVideoId, resumeMs)
++                    val trace = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
++                    if (trace) android.util.Log.d("SimpPlayback", "decision audio=$audioOnly key=$sameKey " +
++                        "transient=$networkFailure active=$internalPlayWhenReady atMs=$resumeMs")
++                    if (currentVideoId != null && playingItem != null && sameKey && audioOnly && networkFailure &&
++                        stillCurrent() && internalPlayWhenReady && !isCrossfading
++                    ) {
++                        // A load error can sit behind two minutes of buffered samples. Only
++                        // re-open when the active player actually reaches that boundary.
++                        val retryOriginal = progress.take(resumeMs)
++                        coroutineScope.launch {
++                            kotlinx.coroutines.yield()
++                            if (!stillCurrent() || player.currentMediaItem != playingItem ||
++                                player.playerError !== error || !internalPlayWhenReady || isCrossfading ||
++                                player.currentPosition != resumeMs || isCurrentTrackVideo() || isCurrentTrackLive()
++                            ) return@launch
++                            val retry = if (retryOriginal) playingItem else playingItem.buildUpon()
++                                .setCustomCacheKey(AudioContinuation.AAC_RECOVERY + currentVideoId)
++                                .build()
++                            try {
++                                if (trace) android.util.Log.d("SimpPlayback", "audio recovery atMs=$resumeMs same=$retryOriginal")
++                                player.setMediaItem(retry, resumeMs)
++                                player.prepare()
++                                player.play()
++                            } catch (failure: Exception) {
++                                if (failure is CancellationException) throw failure
++                                if (stillCurrent()) propagatePlayerError(error)
++                            }
++                        }
++                        return
++                    }
+                     if (stillCurrent() && internalPlayWhenReady && !isCrossfading &&
+                         internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE && hasNextMediaItem()
+                     ) {
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
 --- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
@@ -329,59 +413,3 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamReposi
                      val videoFormat =
                          formatList.find { it.itag == videoItag }
                              ?: formatList.find { it.itag == ITAG.VIDEO_720P }
-diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
---- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
-+++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
-@@ -51,6 +51,7 @@
- import com.maxrave.media3.audio.EqualizerAudioProcessor
- import com.maxrave.media3.audio.EqualizerCurve
- import com.maxrave.media3.audio.SleepFadeAudioProcessor
-+import com.maxrave.media3.service.mediasourcefactory.AudioContinuation
- import com.maxrave.media3.service.mediasourcefactory.PlaybackNetworkPolicy
- import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
- import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
-@@ -2097,6 +2098,44 @@
-                         currentLoadJob === failedLoad && player === currentPlayer &&
-                             localCurrentMediaItemIndex == failedIndex && playlist.getOrNull(failedIndex)?.mediaId == currentVideoId &&
-                             !isCastActive
-+                    val playingItem = player.currentMediaItem
-+                    val originalKey = playingItem?.localConfiguration?.customCacheKey
-+                    if (originalKey?.startsWith(AudioContinuation.AAC_RECOVERY) == true) {
-+                        // This item has already used its one independent recovery. Never
-+                        // re-enter the primary resolver or advance the queue after its failure.
-+                        propagatePlayerError(error)
-+                        return
-+                    }
-+                    val resumeMs = player.currentPosition.coerceAtLeast(0L)
-+                    if (currentVideoId != null && playingItem != null && playingItem.mediaId == currentVideoId &&
-+                        originalKey == currentVideoId && playingItem.mediaMetadata.description != MERGING_DATA_TYPE.VIDEO &&
-+                        stillCurrent() && internalPlayWhenReady && !isCrossfading &&
-+                        AudioContinuation.canRestart(error, currentVideoId, resumeMs)
-+                    ) {
-+                        coroutineScope.launch {
-+                            // ExoPlayer finishes dispatching the failed period before we replace it.
-+                            kotlinx.coroutines.yield()
-+                            if (!stillCurrent() || player.currentMediaItem != playingItem ||
-+                                player.playerError !== error || !internalPlayWhenReady || isCrossfading
-+                            ) return@launch
-+                            val retry = playingItem.buildUpon()
-+                                .setCustomCacheKey(AudioContinuation.AAC_RECOVERY + currentVideoId)
-+                                .build()
-+                            try {
-+                                if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-+                                    android.util.Log.d("SimpPlayback", "audio recovery atMs=$resumeMs")
-+                                }
-+                                // A new period and extractor, same track. Never append AAC to WebM.
-+                                player.setMediaItem(retry, resumeMs)
-+                                player.prepare()
-+                                player.play()
-+                            } catch (failure: Exception) {
-+                                if (failure is CancellationException) throw failure
-+                                if (stillCurrent()) propagatePlayerError(error)
-+                            }
-+                        }
-+                        return
-+                    }
-                     if (stillCurrent() && internalPlayWhenReady && !isCrossfading &&
-                         internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE && hasNextMediaItem()
-                     ) {
