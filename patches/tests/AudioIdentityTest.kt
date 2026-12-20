@@ -39,4 +39,28 @@ class AudioIdentityTest {
         assertFalse(accept(url = null))
         assertFalse(saved.copy(itag = 140).canRecoverWithAac("test", 140, 123, "audio/mp4; codecs=mp4a", "https://a.invalid/music"))
     }
+
+    @Test fun compactRecoveryHasAStableOrderRegardlessOfServerOrder() {
+        val tags = listOf(140, 249, 139, 250, 251)
+        fun ranks(order: List<Int>) = order.mapNotNull { tag ->
+            val type = if (tag == 139 || tag == 140) "audio/mp4; codecs=\"mp4a.40.2\"" else "audio/webm; codecs=\"opus\""
+            saved.recoveryRank("test", tag, 18000L, type, "https://a.invalid/music")?.let { it to tag }
+        }.sortedBy { it.first }.map { it.second }
+        assertTrue(ranks(tags) == listOf(250,249,139,140))
+        assertTrue(ranks(tags.reversed()) == ranks(tags))
+    }
+
+    @Test fun neverUseUnrelatedOrLargerCompactStreams() {
+        fun rank(id: String = "test", size: Long? = 20000, url: String? = "https://a.invalid/audio",
+                 type: String = "audio/webm; codecs=opus") = saved.recoveryRank(id, 250, size, type, url)
+        assertTrue(rank() == 1)
+        assertTrue(rank(id = "other") == null)
+        assertTrue(rank(size = null) == null)
+        assertTrue(rank(size = 0) == null)
+        assertTrue(rank(size = 45678) == null)
+        assertTrue(rank(url = "http://a.invalid/audio") == null)
+        assertTrue(rank(url = null) == null)
+        assertTrue(rank(type = "video/webm; codecs=opus") == null)
+        assertTrue(rank(type = "audio/webm; codecs=vorbis") == null)
+    }
 }

@@ -2,7 +2,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioContinuation.kt
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,124 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -85,10 +85,19 @@ new file mode 100644
 +    }
 +
 +    companion object {
-+        const val AAC_RECOVERY = "RecoveryAAC/"
++        const val AUDIO_RECOVERY = "RecoveryAudio/"
++
++        // A failed range open after the loader retry has no new bytes to play.
++        // Another full prepare of that range would only repeat the same wait.
++        fun exhaustedRange(error: Throwable): Boolean {
++            val http = generateSequence(error) { it.cause }.take(12)
++                .filterIsInstance<HttpDataSource.HttpDataSourceException>().firstOrNull() ?: return false
++            return http.type == HttpDataSource.HttpDataSourceException.TYPE_OPEN &&
++                http.dataSpec.position > 0L && recoverable(http)
++        }
 +
 +        fun canRestart(error: Throwable, mediaId: String, positionMs: Long): Boolean {
-+            if (positionMs <= 0L || mediaId.isBlank() || mediaId.startsWith(AAC_RECOVERY)) return false
++            if (positionMs <= 0L || mediaId.isBlank() || mediaId.startsWith(AUDIO_RECOVERY)) return false
 +            val chain = generateSequence(error) { it.cause }.take(12)
 +            if (chain.any { it is AudioOpenExhausted || it is SSLException ||
 +                (it is InterruptedIOException && it !is SocketTimeoutException)
@@ -122,7 +131,7 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentit
 new file mode 100644
 --- /dev/null
 +++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/AudioIdentity.kt
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,59 @@
 +package com.maxrave.data.repository
 +
 +import com.maxrave.domain.data.entities.NewFormatEntity
@@ -156,11 +165,37 @@ new file mode 100644
 +    videoId == id && itag == 251 && mimeType == "audio/webm" &&
 +        formatTag == 140 && size != null && size > 0L && url?.startsWith("https://") == true &&
 +        type.substringBefore(';').trim() == "audio/mp4" && type.contains("mp4a")
++
++// Order candidates only for an independent extractor. Never append a lower
++// bitrate rendition to the cached bytes of the requested representation.
++internal fun NewFormatEntity.recoveryRank(
++    id: String,
++    tag: Int,
++    size: Long?,
++    type: String?,
++    link: String?,
++): Int? {
++    if (videoId != id || id.isBlank() || tag == itag || size == null || size <= 0 ||
++        link?.startsWith("https://") != true || type == null
++    ) return null
++    if (canRecoverWithAac(id, tag, size, type, link)) return 4
++    if (itag != 251 && itag != 140 && itag != 250) return null
++    val originalSize = contentLength ?: return null
++    if (size >= originalSize) return null
++    val mime = type.substringBefore(';').trim()
++    val codec = type.substringAfter("codecs=", "").trim(' ', '"', '\'')
++    return when {
++        mime == "audio/webm" && codec == "opus" && tag == 250 -> 1
++        mime == "audio/webm" && codec == "opus" && tag == 249 -> 2
++        mime == "audio/mp4" && codec.startsWith("mp4a.") && tag == 139 -> 3
++        else -> null
++    }
++}
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,112 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -198,7 +233,7 @@ new file mode 100644
 +        ) return source.open(dataSpec)
 +        val uri = dataSpec.uri
 +        val tag = uri.getQueryParameter("itag")
-+        if (tag != "251" && tag != "140" && tag != "250") return source.open(dataSpec)
++        if (tag != "251" && tag != "140" && tag != "250" && tag != "249" && tag != "139") return source.open(dataSpec)
 +        total = uri.getQueryParameter("clen")?.toLongOrNull() ?: return source.open(dataSpec)
 +        if (total <= WINDOW || dataSpec.position >= total) return source.open(dataSpec)
 +        val available = total - dataSpec.position
@@ -230,7 +265,7 @@ new file mode 100644
 +                part.httpRequestHeaders.filterKeys { !it.equals("X-Simp-Open-Millis", true) },
 +            ).build()
 +        }
-+        source.open(part.withAdditionalHeaders(mapOf(WINDOW_CALL to "1")))
++        source.open(part)
 +        val header = source.responseHeaders.entries
 +            .firstOrNull { it.key.equals("Content-Range", true) }?.value?.firstOrNull() ?: return false
 +        val match = RANGE.matchEntire(header.trim()) ?: throw ProtocolException("Malformed audio range")
@@ -269,22 +304,6 @@ new file mode 100644
 +        const val WINDOW = 1024L * 1024L
 +        private val RANGE = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
 +
-+        // The factory consumes this private flag before OkHttp sees the request.
-+        // Each validated audio range gets a separate connection pool, including
-+        // when there are concurrent preloads. Share dispatcher, proxy and TLS policy.
-+        private const val WINDOW_CALL = "X-Simp-Window"
-+
-+        fun calls(client: okhttp3.OkHttpClient): okhttp3.Call.Factory = object : okhttp3.Call.Factory {
-+            override fun newCall(request: okhttp3.Request): okhttp3.Call {
-+                if (request.header(WINDOW_CALL) == null) return client.newCall(request)
-+                val clean = request.newBuilder().removeHeader(WINDOW_CALL).build()
-+                val single = client.newBuilder()
-+                    .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
-+                    .build()
-+                return single.newCall(clean)
-+            }
-+        }
-+
 +        fun factory(upstream: DataSource.Factory, debug: Boolean) =
 +            DataSource.Factory { AudioWindows(upstream.createDataSource(), debug) }
 +    }
@@ -314,7 +333,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeEx
                              !isCastActive
 +                    val playingItem = player.currentMediaItem
 +                    val originalKey = playingItem?.localConfiguration?.customCacheKey
-+                    if (originalKey?.startsWith(AudioContinuation.AAC_RECOVERY) == true) {
++                    if (originalKey?.startsWith(AudioContinuation.AUDIO_RECOVERY) == true) {
 +                        propagatePlayerError(error)
 +                        return
 +                    }
@@ -334,7 +353,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeEx
 +                    ) {
 +                        // A load error can sit behind two minutes of buffered samples. Only
 +                        // re-open when the active player actually reaches that boundary.
-+                        val retryOriginal = progress.take(resumeMs)
++                        val retryOriginal = !AudioContinuation.exhaustedRange(error) && progress.take(resumeMs)
 +                        coroutineScope.launch {
 +                            kotlinx.coroutines.yield()
 +                            if (!stillCurrent() || player.currentMediaItem != playingItem ||
@@ -342,7 +361,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeEx
 +                                player.currentPosition != resumeMs || isCurrentTrackVideo() || isCurrentTrackLive()
 +                            ) return@launch
 +                            val retry = if (retryOriginal) playingItem else playingItem.buildUpon()
-+                                .setCustomCacheKey(AudioContinuation.AAC_RECOVERY + currentVideoId)
++                                .setCustomCacheKey(AudioContinuation.AUDIO_RECOVERY + currentVideoId)
 +                                .build()
 +                            try {
 +                                if (trace) android.util.Log.d("SimpPlayback", "audio recovery atMs=$resumeMs same=$retryOriginal")
@@ -397,7 +416,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
      cacheDataSourceFactory: CacheDataSource.Factory,
      downloadCache: SimpleCache,
      playerCache: SimpleCache,
-@@ -275,17 +277,58 @@
+@@ -275,17 +277,74 @@
          downloadCache.getCachedSpans(key).isEmpty()
      return DataSource.Factory {
          val audio = FirstAudioSource(cacheDataSourceFactory.createDataSource(), ::empty)
@@ -410,19 +429,20 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
              audio.refresh = null
              val mediaId = dataSpec.key ?: throw ResolutionFailed()
 +            val failedUri = continuation.takeFailure(mediaId, dataSpec.position)
-+            if (mediaId.startsWith(AudioContinuation.AAC_RECOVERY)) {
-+                val original = mediaId.removePrefix(AudioContinuation.AAC_RECOVERY)
++            if (mediaId.startsWith(AudioContinuation.AUDIO_RECOVERY)) {
++                val original = mediaId.removePrefix(AudioContinuation.AUDIO_RECOVERY)
 +                if (original.isBlank() || LiveStreamRegistry.isLive(original)) throw ResolutionFailed()
 +                if (recoveryKey?.startsWith("$mediaId/") == false) {
 +                    recoveryKey = null
 +                    recoveryUrl = null
 +                }
++                var spare: com.maxrave.domain.data.entities.NewFormatEntity? = null
 +                val alternate = recoveryUrl ?: try {
 +                    runBlocking(Dispatchers.IO) {
 +                        withTimeoutOrNull(PlaybackNetworkPolicy.RESOLVE_MS) {
 +                            val saved = streamRepository.getNewFormat(original).lastOrNull()
 +                                ?: return@withTimeoutOrNull null
-+                            if (saved.videoId != original || saved.itag != 251) return@withTimeoutOrNull null
++                            if (saved.videoId != original || saved.itag !in setOf(251, 250, 140)) return@withTimeoutOrNull null
 +                            streamRepository.getStream(
 +                                dataStoreManager,
 +                                original,
@@ -430,7 +450,8 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
 +                                isVideo = false,
 +                                reportUnavailable = true,
 +                                pinnedAudio = saved,
-+                                recoveryAac = true,
++                                recoveryAudio = true,
++                                onAlternateAudio = { spare = it },
 +                            ).lastOrNull()
 +                        }
 +                    }
@@ -443,6 +464,20 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
 +                if (alternate.isNullOrBlank() || LiveStreamRegistry.isLive(original)) throw ResolutionFailed()
 +                recoveryUrl = alternate
 +                val isolated = recoveryKey ?: (mediaId + "/" + java.util.UUID.randomUUID()).also { recoveryKey = it }
++                // Only an empty, fresh recovery period may change its representation.
++                // Keep the new URL pinned for later seeks under this isolated key.
++                val other = spare
++                val link = other?.audioUrl
++                if (dataSpec.position == 0L && !link.isNullOrBlank() && link != alternate && empty(isolated)) {
++                    audio.alternate = {
++                        if (LiveStreamRegistry.isLive(original) || !empty(isolated)) null
++                        else {
++                            recoveryUrl = link
++                            android.util.Log.d("SimpPlayback", "Recovery spare itag=${other?.itag}")
++                            link
++                        }
++                    }
++                }
 +                return@resolve dataSpec.buildUpon().setUri(alternate.toUri()).setKey(isolated).build()
 +            }
              val isVideo = mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)
@@ -460,7 +495,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
              if (downloadCache.isFullyCached(mediaId, dataSpec.position) ||
                  playerCache.isFullyCached(mediaId, dataSpec.position)
              ) {
-@@ -312,6 +355,26 @@
+@@ -312,6 +371,26 @@
                              ))
                          }?.let {
                              if (isVideo) it.videoUrl else it.audioUrl
@@ -487,7 +522,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
                          }
                          suspend fun selectBackup(aac: com.maxrave.domain.data.entities.NewFormatEntity): String? {
                              val link = aac.audioUrl ?: return null
-@@ -519,7 +582,12 @@
+@@ -519,7 +598,12 @@
              CacheDataSource
                  .Factory()
                  .setCache(playerCache)
@@ -501,24 +536,6 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
          ).setCacheWriteDataSinkFactory(null)
          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
  
-@@ -532,7 +600,7 @@
-     DefaultDataSource.Factory(
-         context,
-         OkHttpDataSource.Factory(
--            OkHttpClient
-+            AudioWindows.calls(OkHttpClient
-                 .Builder()
-                 .connectTimeout(PlaybackNetworkPolicy.CONNECT_MS, TimeUnit.MILLISECONDS)
-                 .readTimeout(PlaybackNetworkPolicy.READ_MS, TimeUnit.MILLISECONDS)
-@@ -543,7 +611,7 @@
-                         eventListenerFactory { MediaCallTrace() }
-                     }
-                 }
--                .build().withMediaHandshakeTimeout(),
-+                .build().withMediaHandshakeTimeout()),
-         ),
-     )
- 
 diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
 --- a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
 +++ b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
@@ -527,7 +544,7 @@ diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRe
          audioMimeType: String? = null, // Optional decoder capability, e.g. audio/mp4 on AVFoundation
          reportUnavailable: Boolean = false,
 +        pinnedAudio: NewFormatEntity? = null,
-+        recoveryAac: Boolean = false,
++        recoveryAudio: Boolean = false,
          onAlternateAudio: ((NewFormatEntity) -> Unit)? = null,
      ): Flow<String?>
  
@@ -539,26 +556,46 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamReposi
          audioMimeType: String?,
          reportUnavailable: Boolean,
 +        pinnedAudio: NewFormatEntity?,
-+        recoveryAac: Boolean,
++        recoveryAudio: Boolean,
          onAlternateAudio: ((NewFormatEntity) -> Unit)?,
      ): Flow<String?> =
          flow {
-@@ -170,6 +172,35 @@
+@@ -170,6 +172,55 @@
                          response.streamingData?.adaptiveFormats?.filter { it.url.isNullOrEmpty().not() }
                              ?: emptyList(),
                      )
 +                    // Only a new extractor with its own cache key may use an alternate
 +                    // encoding after some of the primary representation has been consumed.
-+                    if (recoveryAac) {
-+                        val audio = formatList.firstOrNull { item ->
-+                            !isVideo && !isDownloading && !muxed && item.isAudio &&
-+                                response.videoDetails?.videoId == videoId &&
-+                                pinnedAudio?.canRecoverWithAac(
-+                                    videoId, item.itag, item.contentLength, item.mimeType, item.url,
-+                                ) == true
++                    if (recoveryAudio) {
++                        val original = pinnedAudio
++                        if (isVideo || isDownloading || muxed || original == null ||
++                            response.videoDetails?.videoId != videoId
++                        ) {
++                            emit(null)
++                            return@onSuccess
 +                        }
-+                        Logger.d("Stream", if (audio == null) "Recovery unavailable" else "Recovery AAC selected")
-+                        emit(audio?.url)
++                        val candidates = formatList.mapNotNull { item ->
++                            if (!item.isAudio) return@mapNotNull null
++                            original.recoveryRank(
++                                videoId, item.itag, item.contentLength, item.mimeType, item.url,
++                            )?.let { it to item }
++                        }.sortedBy { it.first }.map { it.second }.distinctBy { it.itag }
++                        val best = candidates.firstOrNull()
++                        // Offer one other representation from the very same response.
++                        // A failed zero-byte open may take it before the extractor reads.
++                        candidates.getOrNull(1)?.let { next ->
++                            onAlternateAudio?.invoke(
++                                original.copy(
++                                    itag = next.itag, audioUrl = next.url,
++                                    mimeType = next.mimeType.substringBefore(';').trim(),
++                                    codecs = next.mimeType.substringAfter("codecs=", "").trim(' ', '"', '\''),
++                                    sampleRate = next.audioSampleRate, bitrate = next.bitrate,
++                                    contentLength = next.contentLength,
++                                ),
++                            )
++                        }
++                        Logger.d("Stream", if (best == null) "Recovery unavailable" else "Recovery selected itag=${best.itag}")
++                        emit(best?.url)
 +                        return@onSuccess
 +                    }
 +                    // When a cache prefix exists, do not overwrite the saved format

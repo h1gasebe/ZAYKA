@@ -889,6 +889,19 @@ class MediaOpenIntegrationTest {
     @Test fun limited() = exercise(429)
     @Test fun transient() = exercise(503)
 
+    @Test fun exhaustedRangeIsDifferentFromReadFailureAndInitialOpen() {
+        val spec = DataSpec.Builder().setUri("https://a.invalid/music").setKey("test").build()
+        fun timeout(start: Long, kind: Int) = HttpDataSource.HttpDataSourceException(
+            SocketTimeoutException(), spec.subrange(start),
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT, kind,
+        )
+        val open = HttpDataSource.HttpDataSourceException.TYPE_OPEN
+        assertTrue(AudioContinuation.exhaustedRange(timeout(100L, open)))
+        assertFalse(AudioContinuation.exhaustedRange(timeout(0L, open)))
+        assertFalse(AudioContinuation.exhaustedRange(timeout(100L, HttpDataSource.HttpDataSourceException.TYPE_READ)))
+        assertFalse(AudioContinuation.exhaustedRange(java.io.InterruptedIOException()))
+    }
+
     @Test fun onlyTransientErrorsMayRestartAnActiveTrack() {
         val spec = DataSpec.Builder().setUri("https://a.invalid/music")
             .setKey("test").setPosition(80000L).build()
@@ -899,7 +912,7 @@ class MediaOpenIntegrationTest {
         assertTrue(AudioContinuation.canRestart(timeout(spec), "test", 1000))
         assertFalse(AudioContinuation.canRestart(timeout(spec), "test", 0))
         assertFalse(AudioContinuation.canRestart(timeout(spec), "other", 1000))
-        val retry = spec.buildUpon().setKey(AudioContinuation.AAC_RECOVERY + "test").build()
+        val retry = spec.buildUpon().setKey(AudioContinuation.AUDIO_RECOVERY + "test").build()
         assertFalse(AudioContinuation.canRestart(timeout(retry), "test", 1000))
         assertFalse(AudioContinuation.canRestart(java.io.InterruptedIOException(), "test", 1000))
         assertFalse(AudioContinuation.canRestart(AudioOpenExhausted(timeout(spec)), "test", 1000))
@@ -933,14 +946,18 @@ class MediaOpenIntegrationTest {
         assertFalse(budget.take(450000L))
     }
 
-    private fun recoverActiveTrack(failAlternate: Boolean, sameFormat: Boolean = false) {
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun anExhaustedRangeSkipsTheRedundantPrepare() =
+        recoverActiveTrack(false, exhaustedOpen = true)
+
+    private fun recoverActiveTrack(failAlternate: Boolean, sameFormat: Boolean = false, exhaustedOpen: Boolean = false) {
         val app = RuntimeEnvironment.getApplication()
         val settings = stub<DataStoreManager> { getter ->
             if (getter == "getCrossfadeDuration") flowOf(0) else flowOf("FALSE")
         }
         val repository = stub<StreamRepository> { null }
         val key = "test-audio"
-        val backup = AudioContinuation.AAC_RECOVERY + key
+        val backup = AudioContinuation.AUDIO_RECOVERY + key
         val primary = pcmWave(12)
         val alternate = pcmWave(12, 1024)
         val boundary = 44100 * 2 * 3 + 44
@@ -966,9 +983,9 @@ class MediaOpenIntegrationTest {
                     if (alt) return second.read(buffer, offset, length)
                     if (sameFormat && generation > 1) return first.read(buffer, offset, length)
                     if (pos >= boundary) throw HttpDataSource.HttpDataSourceException(
-                        SocketTimeoutException(), request,
+                        SocketTimeoutException(), if (exhaustedOpen) request.buildUpon().setPosition(boundary.toLong()).build() else request,
                         androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-                        HttpDataSource.HttpDataSourceException.TYPE_READ,
+                        if (exhaustedOpen) HttpDataSource.HttpDataSourceException.TYPE_OPEN else HttpDataSource.HttpDataSourceException.TYPE_READ,
                     )
                     val n = first.read(buffer, offset, minOf(length, boundary - pos.toInt()))
                     if (n > 0) pos += n
@@ -1025,6 +1042,7 @@ class MediaOpenIntegrationTest {
                 return
             }
             assertTrue(calls.contains(backup))
+            if (exhaustedOpen) assertEquals(2, generations.get())
             assertTrue(calls.dropWhile { it == key }.all { it == backup })
             if (failAlternate) {
                 assertEquals("ERROR", state)
@@ -1050,7 +1068,7 @@ class MediaOpenIntegrationTest {
         val requests = ConcurrentLinkedQueue<String>()
         val network = OkHttpClient.Builder().retryOnConnectionFailure(false)
             .readTimeout(3, TimeUnit.SECONDS).build()
-        val source = AudioWindows(OkHttpDataSource.Factory(AudioWindows.calls(network)).createDataSource()) { true }
+        val source = AudioWindows(OkHttpDataSource.Factory(network).createDataSource()) { true }
         val totalCalls = if (corrupt || unsupported) 2 else ((wanted + AudioWindows.WINDOW - 1) / AudioWindows.WINDOW).toInt()
         ServerSocket(0, 3, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5000
@@ -1063,7 +1081,6 @@ class MediaOpenIntegrationTest {
                         while (true) {
                             val line = reader.readLine() ?: break
                             if (line.isEmpty()) break
-                            check(!line.startsWith("X-Simp-Window:", true))
                             if (line.startsWith("Range:", true)) range = line.substringAfter(":").trim()
                         }
                         requests.add(range)
@@ -1121,55 +1138,6 @@ class MediaOpenIntegrationTest {
             } finally {
                 source.close()
                 network.connectionPool.evictAll()
-            }
-        }
-    }
-
-    @Test fun privateWindowFlagIsStrippedAndOnlyWindowCallsUseNewSockets() {
-        val ports = ConcurrentLinkedQueue<Int>()
-        val network = OkHttpClient.Builder().retryOnConnectionFailure(false)
-            .readTimeout(2, TimeUnit.SECONDS).build()
-        val factory = AudioWindows.calls(network)
-        val accepted = ConcurrentLinkedQueue<java.net.Socket>()
-        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
-            server.soTimeout = 4000
-            val peer = thread(isDaemon = true) {
-                repeat(3) { index ->
-                    val socket = server.accept()
-                    accepted.add(socket)
-                    val reader = socket.getInputStream().bufferedReader()
-                    socket.soTimeout = 3000
-                    repeat(if (index == 0) 2 else 1) {
-                        check(reader.readLine().startsWith("GET "))
-                        while (true) {
-                            val line = reader.readLine() ?: error("No headers")
-                            if (line.isEmpty()) break
-                            check(!line.startsWith("X-Simp-Window:", true))
-                        }
-                        ports.add(socket.port)
-                        socket.getOutputStream().write(
-                            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx".toByteArray(),
-                        )
-                    }
-                }
-            }
-            try {
-                repeat(4) { i ->
-                    val builder = okhttp3.Request.Builder().url("http://127.0.0.1:" + server.localPort + "/audio")
-                    if (i >= 2) builder.header("X-Simp-Window", "1")
-                    val call = factory.newCall(builder.build())
-                    assertNull(call.request().header("X-Simp-Window"))
-                    call.execute().use { assertEquals("x", it.body!!.string()) }
-                }
-                peer.join(2000)
-                assertFalse(peer.isAlive)
-                assertEquals(4, ports.size)
-                assertEquals(ports.elementAt(0), ports.elementAt(1))
-                assertEquals(3, ports.toSet().size)
-                println("MEDIA_TEST windows ordinary=2 sockets=1 isolated=2 sockets=2 marker=false")
-            } finally {
-                network.connectionPool.evictAll()
-                accepted.forEach { it.close() }
             }
         }
     }
