@@ -195,10 +195,11 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,204 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.HttpDataSource
 +import androidx.media3.datasource.DataSource
 +import androidx.media3.datasource.DataSpec
 +import com.maxrave.common.MERGING_DATA_TYPE
@@ -224,7 +225,78 @@ new file mode 100644
 +    private var inWindow = 0L
 +    private var ranged = false
 +
++    // A compact recovery period may be redirected to a usable origin only once.
++    // Matroska often reads just the header and then seeks twice (index, timestamp).
++    // Only expose a complete, verified response to those seeks. No static URL map.
++    private class Snapshot(val key: String, val url: String, val bytes: ByteArray)
++    private var snapshot: Snapshot? = null
++    private var local: DataSpec? = null
++    private var cursor = 0
++    private var limit = 0
++    private var closedEarly = false
++
++    override fun getUri(): android.net.Uri? = local?.uri ?: source.uri
++
++    private fun useSnapshot(spec: DataSpec, data: Snapshot): Long {
++        local = spec
++        cursor = spec.position.toInt()
++        val left = data.bytes.size - cursor
++        val length = if (spec.length < 0L) left else minOf(left.toLong(), spec.length).toInt()
++        limit = cursor + length
++        if (debug) android.util.Log.d("SimpPlayback", "compact local at=$cursor size=$length")
++        return length.toLong()
++    }
++
++    private fun buffer(spec: DataSpec, key: String, size: Long): Long {
++        val request = spec.subrange(0L, size)
++        val start = System.nanoTime()
++        val bytes = try {
++            val opened = source.open(request)
++            val headers = source.responseHeaders
++            fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, true) }?.value?.singleOrNull()
++            val range = header("Content-Range")
++            val length = header("Content-Length")?.toLongOrNull()
++            if (opened != size || (length != null && length != size) ||
++                (range == null && (length != size || headers.keys.any { it.equals("Content-Range", true) })) ||
++                (range != null && !range.trim().equals("bytes 0-${size - 1}/$size", true))
++            ) throw ProtocolException("Inconsistent compact audio response")
++            val data = ByteArray(size.toInt())
++            var used = 0
++            while (used < data.size) {
++                if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Audio cancelled")
++                if ((System.nanoTime() - start) / 1_000_000L >= PlaybackNetworkPolicy.READ_MS)
++                    throw java.net.SocketTimeoutException("Compact audio budget")
++                val n = source.read(data, used, minOf(32768, data.size - used))
++                if (n <= 0) throw EOFException("Incomplete compact audio")
++                used += n
++            }
++            data
++        } catch (e: java.io.IOException) {
++            // No bytes have left open(). A timeout can still take the one spare
++            // allowed by FirstAudioSource on an empty recovery key.
++            val timeout = generateSequence<Throwable>(e) { it.cause }.take(8)
++                .any { it is java.net.SocketTimeoutException }
++            if (!timeout || e is HttpDataSource.InvalidResponseCodeException ||
++                e is HttpDataSource.HttpDataSourceException &&
++                e.type == HttpDataSource.HttpDataSourceException.TYPE_OPEN
++            ) throw e
++            throw HttpDataSource.HttpDataSourceException(
++                e, request, androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
++                HttpDataSource.HttpDataSourceException.TYPE_OPEN,
++            )
++        } finally {
++            closedEarly = true
++            source.close()
++        }
++        val value = Snapshot(key, spec.uri.toString(), bytes)
++        snapshot = value
++        if (debug) android.util.Log.d("SimpPlayback", "compact ready bytes=$size")
++        return useSnapshot(spec, value)
++    }
++
 +    override fun open(dataSpec: DataSpec): Long {
++        closedEarly = false
++        local = null
 +        ranged = false
 +        original = null
 +        val key = dataSpec.key
@@ -235,15 +307,26 @@ new file mode 100644
 +        val tag = uri.getQueryParameter("itag")
 +        if (tag != "251" && tag != "140" && tag != "250" && tag != "249" && tag != "139") return source.open(dataSpec)
 +        total = uri.getQueryParameter("clen")?.toLongOrNull() ?: return source.open(dataSpec)
-+        if (total <= WINDOW || dataSpec.position >= total) return source.open(dataSpec)
++        val saved = snapshot
++        if (saved != null && key == saved.key && uri.toString() == saved.url && dataSpec.position <= saved.bytes.size) {
++            closedEarly = true
++            return useSnapshot(dataSpec, saved)
++        }
++        snapshot = null
++        if (total in 1L..(3 * WINDOW) && dataSpec.position == 0L &&
++            (dataSpec.length < 0L || dataSpec.length == total) &&
++            key.startsWith(AudioContinuation.AUDIO_RECOVERY) && (tag == "250" || tag == "249" || tag == "139") &&
++            uri.getQueryParameter("range") == null && dataSpec.httpRequestHeaders.keys.none { it.equals("Range", true) }
++        ) return buffer(dataSpec, key, total)
++        if (total <= 0 || dataSpec.position >= total) return source.open(dataSpec)
 +        val available = total - dataSpec.position
 +        remaining = if (dataSpec.length < 0L) available else minOf(available, dataSpec.length)
-+        if (remaining <= WINDOW) return source.open(dataSpec)
 +        // The app sometimes appends its own full-file range. Drop only that exact
 +        // suffix before Media3 supplies Range. Preserve every server-provided parameter.
 +        val address = uri.toString().removeSuffix("&range=0-$total")
 +        val clean = if (address == uri.toString()) dataSpec else dataSpec.withUri(android.net.Uri.parse(address))
 +        if (clean.uri.getQueryParameter("range") != null) return source.open(dataSpec)
++        if (remaining <= WINDOW) return source.open(if (dataSpec.position > 0L) clean else dataSpec)
 +        original = clean
 +        consumed = 0L
 +        val logicalLength = remaining
@@ -278,6 +361,14 @@ new file mode 100644
 +    }
 +
 +    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
++        if (local != null) {
++            if (length == 0) return 0
++            if (cursor >= limit) return -1
++            val count = minOf(length, limit - cursor)
++            checkNotNull(snapshot).bytes.copyInto(buffer, offset, cursor, cursor + count)
++            cursor += count
++            return count
++        }
 +        if (!ranged) return source.read(buffer, offset, length)
 +        if (length == 0) return 0
 +        if (remaining == 0L) return -1
@@ -297,7 +388,8 @@ new file mode 100644
 +    override fun close() {
 +        original = null
 +        ranged = false
-+        source.close()
++        local = null
++        if (!closedEarly) source.close()
 +    }
 +
 +    companion object {

@@ -1141,4 +1141,83 @@ class MediaOpenIntegrationTest {
             }
         }
     }
+
+@Test fun oneCompactResponseSurvivesExtractorSeeks() = compactTrial(false, false)
+    @Test fun wrongCompactRangeCannotReachTheExtractor() = compactTrial(true, false)
+    @Test fun truncatedCompactResponseIsNeverPublished() = compactTrial(false, true)
+
+    private fun compactTrial(badRange: Boolean, truncated: Boolean) {
+        val app = RuntimeEnvironment.getApplication()
+        val database = androidx.media3.database.StandaloneDatabaseProvider(app)
+        val cache = androidx.media3.datasource.cache.SimpleCache(
+            java.io.File(app.cacheDir, java.util.UUID.randomUUID().toString()),
+            androidx.media3.datasource.cache.NoOpCacheEvictor(), database,
+        )
+        val size = 2 * 1024 * 1024 + 551
+        val content = ByteArray(size).also { java.util.Random(487L).nextBytes(it) }
+        val network = OkHttpClient.Builder().retryOnConnectionFailure(false).readTimeout(2, TimeUnit.SECONDS).build()
+        val requests = ConcurrentLinkedQueue<String>()
+        val source = androidx.media3.datasource.cache.CacheDataSource.Factory().setCache(cache)
+            .setUpstreamDataSourceFactory(DataSource.Factory {
+                AudioWindows(OkHttpDataSource.Factory(network).createDataSource()) { true }
+            }).createDataSource()
+        val key = AudioContinuation.AUDIO_RECOVERY + "demo/period"
+        try {
+            ServerSocket(0, 3, InetAddress.getByName("127.0.0.1")).use { server ->
+                server.soTimeout = 4000
+                val uri = "http://127.0.0.1:${server.localPort}/file?itag=250&clen=$size"
+                val spec = DataSpec.Builder().setUri(uri).setKey(key).build()
+                val peer = thread(isDaemon = true) {
+                    server.accept().use { socket ->
+                        val reader = socket.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Range:", true)) requests.add(line.substringAfter(":").trim())
+                        }
+                        val output = socket.getOutputStream()
+                        val start = if (badRange) 1 else 0
+                        output.write(("HTTP/1.1 206 Partial Content\r\nConnection: close\r\n" +
+                            "Content-Length: $size\r\nContent-Range: bytes $start-${size-1}/$size\r\n\r\n").toByteArray())
+                        if (!badRange) output.write(content, 0, if (truncated) size - 37 else size)
+                    }
+                }
+                val result = runCatching { source.open(spec) }
+                if (truncated || badRange) {
+                    assertTrue(result.exceptionOrNull() is java.io.IOException)
+                    source.close()
+                    assertTrue(cache.getCachedSpans(key).isEmpty())
+                } else {
+                    assertEquals(size.toLong(), result.getOrThrow())
+                    fun checkBlock(position: Int, count: Int) {
+                        val bytes = ByteArray(count)
+                        var used = 0
+                        while (used < count) {
+                            val n = source.read(bytes, used, count - used)
+                            assertTrue(n > 0)
+                            used += n
+                        }
+                        assertArrayEquals(content.copyOfRange(position, position + count), bytes)
+                        source.close()
+                    }
+                    checkBlock(0, 912)
+                    peer.join(2000)
+                    server.close()
+                    for (pos in listOf(size - 256, size / 2, 0)) {
+                        source.open(spec.subrange(pos.toLong()))
+                        checkBlock(pos, if (pos == 0) size else 256)
+                    }
+                    assertTrue(cache.isCached(key, 0L, size.toLong()))
+                }
+                peer.join(2000)
+                assertFalse(peer.isAlive)
+                assertEquals(listOf("bytes=0-${size - 1}"), requests.toList())
+            }
+        } finally {
+            source.close()
+            cache.release()
+            database.close()
+            network.connectionPool.evictAll()
+        }
+    }
 }
