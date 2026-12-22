@@ -195,7 +195,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,219 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -330,11 +330,26 @@ new file mode 100644
 +        original = clean
 +        consumed = 0L
 +        val logicalLength = remaining
++        val firstStart = System.nanoTime()
 +        if (!openNext(clean)) {
 +            // A server ignoring Range must not turn a partial local read into EOF.
 +            source.close()
 +            original = null
-+            return source.open(dataSpec)
++            val limit = dataSpec.httpRequestHeaders.entries.firstOrNull {
++                it.key.equals("X-Simp-Open-Millis", true)
++            } ?: return source.open(dataSpec)
++            val requested = limit.value.toLongOrNull() ?: return source.open(dataSpec)
++            val spent = (System.nanoTime() - firstStart) / 1_000_000L
++            val left = requested.coerceAtMost(PlaybackNetworkPolicy.READ_MS) - spent
++            if (left <= 0L) {
++                closedEarly = true
++                throw HttpDataSource.HttpDataSourceException(
++                    AudioHeaderTimeout(), dataSpec,
++                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
++                    HttpDataSource.HttpDataSourceException.TYPE_OPEN,
++                )
++            }
++            return source.open(dataSpec.withAdditionalHeaders(mapOf(limit.key to left.toString())))
 +        }
 +        ranged = true
 +        return logicalLength
@@ -403,15 +418,80 @@ new file mode 100644
 diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 --- a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeExoPlayerAdapter.kt
-@@ -51,6 +51,7 @@
+@@ -51,6 +51,8 @@
  import com.maxrave.media3.audio.EqualizerAudioProcessor
  import com.maxrave.media3.audio.EqualizerCurve
  import com.maxrave.media3.audio.SleepFadeAudioProcessor
 +import com.maxrave.media3.service.mediasourcefactory.AudioContinuation
++import com.maxrave.media3.service.mediasourcefactory.RetryDeferred
  import com.maxrave.media3.service.mediasourcefactory.PlaybackNetworkPolicy
  import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
  import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
-@@ -2011,6 +2012,7 @@
+@@ -1733,6 +1735,22 @@
+      * State transition helper - mirrors GstreamerPlayerAdapter.transitionToState()
+      */
+     private fun propagatePlayerError(error: PlaybackException) {
++        val chain = generateSequence<Throwable>(error) { it.cause }.take(12)
++        val http = chain.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
++            ?: chain.filterIsInstance<RetryDeferred>().firstOrNull()?.status
++        if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
++            val kind = when {
++                http != null -> "HTTP_$http"
++                error.errorCodeName.contains("DECOD") -> "DECODER"
++                chain.any { it is java.net.UnknownHostException } -> "DNS"
++                chain.any { it is javax.net.ssl.SSLException || it is javax.net.ssl.SSLPeerUnverifiedException } -> "TLS"
++                chain.any { it is java.net.ConnectException } -> "TCP"
++                chain.any { it is java.net.SocketTimeoutException } -> "TIMEOUT"
++                chain.any { it is java.net.ProtocolException } -> "PROTOCOL"
++                else -> "OTHER"
++            }
++            android.util.Log.d("SimpPlayback", "t=${android.os.SystemClock.elapsedRealtime()} event=player_error kind=$kind code=${error.errorCode}")
++        }
+         val genericError =
+             PlayerError(
+                 errorCode =
+@@ -1743,13 +1761,9 @@
+                 errorCodeName = error.errorCodeName,
+                 message = error.message,
+                 cause = error,
+-                httpCode =
+-                    generateSequence<Throwable>(error) { it.cause }
+-                        .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+-                        .firstOrNull()
+-                        ?.responseCode,
++                httpCode = http,
+             )
+-        Logger.e(TAG, "Playback error: ${error.message}")
++        Logger.e(TAG, "Playback error code=${error.errorCode}")
+         listeners.forEach { it.onPlayerError(genericError) }
+         transitionToState(InternalState.ERROR)
+     }
+@@ -1811,6 +1825,10 @@
+             }
+ 
+             InternalState.ERROR -> {
++                if (cachedIsLoading) {
++                    cachedIsLoading = false
++                    listeners.forEach { it.onIsLoadingChanged(false) }
++                }
+                 cancelPrecaching()
+                 clearAllPrecacheInternal()
+                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
+@@ -1831,8 +1849,13 @@
+         index: Int,
+         startPositionMs: Long,
+         shouldPlay: Boolean,
++        renewing: Boolean = false,
+     ) {
+         if (index !in playlist.indices) return
++        if (!renewing) {
++            retryVideoId = null
++            retryCount = 0
++        }
+ 
+         val mediaItem = playlist[index]
+         val videoId = mediaItem.mediaId
+@@ -2011,6 +2034,7 @@
          // Clean up old listener first
          cleanupPlayerListenerInternal()
  
@@ -419,7 +499,18 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeEx
          val listener =
              object : Player.Listener {
                  override fun onPlaybackStateChanged(playbackState: Int) {
-@@ -2097,6 +2099,50 @@
+@@ -2039,9 +2063,7 @@
+                             // Duration should be available now
+                             val dur = player.duration
+                             if (dur > 0) cachedDuration = dur
+-                            // Reset retry counter on successful playback
+-                            retryCount = 0
+-                            retryVideoId = null
++                            // READY may be the very same cached prefix. It does not rearm URL renewal.
+                         }
+ 
+                         Player.STATE_BUFFERING -> {
+@@ -2097,6 +2119,50 @@
                          currentLoadJob === failedLoad && player === currentPlayer &&
                              localCurrentMediaItemIndex == failedIndex && playlist.getOrNull(failedIndex)?.mediaId == currentVideoId &&
                              !isCastActive
@@ -470,6 +561,37 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/exoplayer/CrossfadeEx
                      if (stillCurrent() && internalPlayWhenReady && !isCrossfading &&
                          internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE && hasNextMediaItem()
                      ) {
+@@ -2152,10 +2218,10 @@
+                         }
+                         if (retryCount < maxRetryCount) {
+                             retryCount++
+-                            Logger.w(TAG, "Retryable source error (attempt $retryCount/$maxRetryCount) for $currentVideoId: ${error.errorCodeName}")
++                            Logger.w(TAG, "Refreshing media source (attempt $retryCount/$maxRetryCount): ${error.errorCodeName}")
+                             // Snapshot the current position so the retry resumes where playback
+                             // failed instead of restarting the track from the beginning.
+-                            val resumePositionMs = cachedPosition.coerceAtLeast(0L)
++                            val resumePositionMs = player.currentPosition.coerceAtLeast(0L)
+                             coroutineScope.launch {
+                                 try {
+                                     if (!stillCurrent()) return@launch
+@@ -2167,7 +2233,7 @@
+                                     // Evict from precache (it may hold a stale player)
+                                     precachedPlayers.remove(currentVideoId)?.player?.release()
+                                     // Reload the track at the saved position
+-                                    loadAndPlayTrackInternal(failedIndex, resumePositionMs, shouldPlay = internalPlayWhenReady)
++                                    loadAndPlayTrackInternal(failedIndex, resumePositionMs, shouldPlay = internalPlayWhenReady, renewing = true)
+                                 } catch (e: Exception) {
+                                     if (e is CancellationException) throw e
+                                     if (!stillCurrent()) return@launch
+@@ -2177,7 +2243,7 @@
+                             }
+                             return
+                         }
+-                        Logger.e(TAG, "Max retries ($maxRetryCount) exhausted for $currentVideoId")
++                        Logger.e(TAG, "Source refresh budget exhausted")
+                     }
+ 
+                     propagatePlayerError(error)
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
 --- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/LiveStreamPlayback.kt
@@ -490,16 +612,17 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 --- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-@@ -17,6 +17,8 @@
+@@ -17,6 +17,9 @@
  import androidx.media3.database.DatabaseProvider
  import androidx.media3.database.StandaloneDatabaseProvider
  import com.maxrave.media3.service.mediasourcefactory.FirstAudioSource
 +import com.maxrave.media3.service.mediasourcefactory.AudioContinuation
 +import com.maxrave.media3.service.mediasourcefactory.AudioWindows
++import com.maxrave.media3.service.mediasourcefactory.MediaRedirectGuard
  import com.maxrave.media3.service.mediasourcefactory.AudioHeaderDeadline
  import androidx.media3.datasource.DataSource
  import androidx.media3.datasource.DataSpec
-@@ -263,7 +265,7 @@
+@@ -263,29 +266,87 @@
      }
  
  @UnstableApi
@@ -508,7 +631,12 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
      cacheDataSourceFactory: CacheDataSource.Factory,
      downloadCache: SimpleCache,
      playerCache: SimpleCache,
-@@ -275,17 +277,74 @@
+     dataStoreManager: DataStoreManager,
+     streamRepository: StreamRepository,
+     coroutineScope: CoroutineScope,
++    debugPlayback: Boolean = false,
+ ): DataSource.Factory {
+     fun empty(key: String) = playerCache.getCachedSpans(key).isEmpty() &&
          downloadCache.getCachedSpans(key).isEmpty()
      return DataSource.Factory {
          val audio = FirstAudioSource(cacheDataSourceFactory.createDataSource(), ::empty)
@@ -587,7 +715,20 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
              if (downloadCache.isFullyCached(mediaId, dataSpec.position) ||
                  playerCache.isFullyCached(mediaId, dataSpec.position)
              ) {
-@@ -312,6 +371,26 @@
+@@ -303,7 +364,11 @@
+                         val format = streamRepository.getNewFormat(mediaId).lastOrNull()
+                         val cleanStart = !isVideo && dataSpec.position == 0L && empty(mediaId)
+                         val stalled = cleanStart && PlaybackNetworkPolicy.refreshStalled(format?.audioUrl, 0L, false)
+-                        val cached = format?.takeIf { it.expiredTime > now() }?.takeUnless {
++                        val expired = format != null && format.expiredTime <= now()
++                        if (expired && !isVideo && debugPlayback) {
++                            android.util.Log.d("SimpPlayback", "t=${android.os.SystemClock.elapsedRealtime()} event=expired_url action=resolve")
++                        }
++                        val cached = format?.takeUnless { expired }?.takeUnless {
+                             cleanStart && (stalled || PlaybackNetworkPolicy.reselectAudio(
+                                 it.itag,
+                                 QUALITY.itagOf(dataStoreManager.quality.first()),
+@@ -312,6 +377,26 @@
                              ))
                          }?.let {
                              if (isVideo) it.videoUrl else it.audioUrl
@@ -614,7 +755,15 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
                          }
                          suspend fun selectBackup(aac: com.maxrave.domain.data.entities.NewFormatEntity): String? {
                              val link = aac.audioUrl ?: return null
-@@ -519,7 +598,12 @@
+@@ -414,6 +499,7 @@
+             dataStoreManager,
+             streamRepository,
+             coroutineScope,
++            debugPlayback = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0,
+         ),
+         provideExtractorFactory(),
+     ).setLoadErrorHandlingPolicy(LiveStreamAwareLoadErrorHandlingPolicy())
+@@ -519,7 +605,12 @@
              CacheDataSource
                  .Factory()
                  .setCache(playerCache)
@@ -628,6 +777,23 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModul
          ).setCacheWriteDataSinkFactory(null)
          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
  
+@@ -537,11 +628,12 @@
+                 .connectTimeout(PlaybackNetworkPolicy.CONNECT_MS, TimeUnit.MILLISECONDS)
+                 .readTimeout(PlaybackNetworkPolicy.READ_MS, TimeUnit.MILLISECONDS)
+                 .proxy(proxy)
+-                .addInterceptor(AudioHeaderDeadline())
+                 .apply {
+-                    if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+-                        eventListenerFactory { MediaCallTrace() }
+-                    }
++                    val guard = MediaRedirectGuard()
++                    addInterceptor(AudioHeaderDeadline(guard))
++                    addNetworkInterceptor(guard)
++                    val debug = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
++                    eventListenerFactory { MediaCallTrace(debug) }
+                 }
+                 .build().withMediaHandshakeTimeout(),
+         ),
 diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
 --- a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
 +++ b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/StreamRepository.kt
@@ -708,3 +874,366 @@ diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/StreamReposi
                      val videoFormat =
                          formatList.find { it.itag == videoItag }
                              ?: formatList.find { it.itag == ITAG.VIDEO_720P }
+diff --git a/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt b/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
+--- a/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
++++ b/data/src/androidMain/kotlin/com/maxrave/data/mediaservice/MediaServiceHandlerImpl.kt
+@@ -3004,9 +3004,9 @@
+     override fun onPlayerError(error: PlayerError) {
+         when (error.errorCode) {
+             PlayerConstants.ERROR_CODE_TIMEOUT -> {
+-                Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
++                Logger.e("Player Error", "Playback code=${error.errorCode}")
+                 if (isAppInForeground()) {
+-                    showToast(ToastType.PlayerError(error.errorCodeName))
++                    showToast(ToastType.PlayerError(error.httpCode?.let { "HTTP_$it" } ?: error.errorCodeName))
+                 } else {
+                     Logger.w("Player Error", "App is not in foreground, skipping toast")
+                 }
+@@ -3014,12 +3014,12 @@
+             }
+ 
+             else -> {
+-                Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
++                Logger.e("Player Error", "Playback code=${error.errorCode}")
+                 // The tier that gave this track its stream, as the info sheet shows it.
+                 val videoId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                 pushPlayerError(error.copy(source = videoId?.let { streamRepository.getExtractSource(it) }))
+                 if (isAppInForeground()) {
+-                    showToast(ToastType.PlayerError(error.errorCodeName))
++                    showToast(ToastType.PlayerError(error.httpCode?.let { "HTTP_$it" } ?: error.errorCodeName))
+                 } else {
+                     Logger.w("Player Error", "App is not in foreground, skipping toast")
+                 }
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
+@@ -2,50 +2,110 @@
+ 
+ import android.os.SystemClock
+ import android.util.Log
+-import okhttp3.Call
+-import okhttp3.EventListener
+-import okhttp3.Handshake
+-import okhttp3.Response
++import com.maxrave.media3.service.mediasourcefactory.*
++import okhttp3.*
+ import java.io.IOException
+ import java.net.InetAddress
+ import java.net.InetSocketAddress
+ import java.net.Proxy
++import java.net.SocketTimeoutException
++import java.net.UnknownHostException
+ import java.util.concurrent.atomic.AtomicInteger
++import javax.net.ssl.SSLException
+ 
+-/** Debug-only timings. No hosts, URL, cookies, device IDs or exception messages. */
+-internal class MediaCallTrace : EventListener() {
+-    private val id = nextId.incrementAndGet()
+-    private val start = SystemClock.elapsedRealtime()
++/** One listener per call. Only fixed labels, counters, durations and HTTP status are emitted. */
++internal class MediaCallTrace(private val debug: Boolean = true) : EventListener() {
++    private val id = if (debug) nextId.incrementAndGet() else 0
++    private val start = if (debug) SystemClock.elapsedRealtime() else 0L
++    @Volatile private var hop = 0
++    @Volatile private var connection = 0
++    @Volatile private var phase = "start"
++    @Volatile private var extended = false
++    @Volatile private var target = "other"
++
++    private fun category(host: String) = if (PlaybackNetworkPolicy.isMediaCdn(host)) "media" else "other"
+ 
+     private fun mark(event: String) {
+-        Log.d("SimpTransport", "id=$id ms=${SystemClock.elapsedRealtime() - start} $event")
++        if (!debug) return
++        val now = SystemClock.elapsedRealtime()
++        Log.d("SimpTransport", "id=$id t=$now ms=${now-start} hop=$hop conn=$connection target=$target phase=$phase event=$event")
+     }
+ 
+-    override fun callStart(call: Call) = mark("start")
+-    override fun dnsStart(call: Call, domainName: String) = mark("dnsStart")
++    private fun failure(e: IOException): String = when {
++        e is RetryDeferred -> "DEFER_${e.status}"
++        e is InvalidRedirect -> "REDIRECT"
++        e is AudioHeaderTimeout -> "HEADER_DEADLINE"
++        e is UnknownHostException -> "DNS"
++        e is SSLException || e is javax.net.ssl.SSLPeerUnverifiedException -> "TLS"
++        e is SocketTimeoutException -> "${phase}_timeout"
++        phase == "body" -> "BODY_BROKEN"
++        phase == "tls" -> "TLS"
++        phase == "tcp" -> "TCP"
++        e is java.net.ProtocolException && hop > 0 -> "REDIRECT"
++        else -> "IO"
++    }
++
++    override fun callStart(call: Call) {
++        target = category(call.request().url.host)
++        mark("start")
++    }
++    override fun dnsStart(call: Call, domainName: String) {
++        phase = "dns"
++        mark("dnsStart")
++    }
+     override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) = mark("dnsEnd")
+-    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = mark("connect ${proxy.type()}")
+-    override fun secureConnectStart(call: Call) = mark("tlsStart")
+-    override fun secureConnectEnd(call: Call, handshake: Handshake?) = mark("tlsEnd")
+-    // Ephemeral IDs correlate hops within the process, without logging signed URLs or IPs.
+-    override fun requestHeadersEnd(call: Call, request: okhttp3.Request) {
+-        if (request.url.host.endsWith(".googlevideo.com")) mark("edge=${edgeId(request.url.host)}")
++
++    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
++        connection++
++        phase = "tcp"
++        mark("connect_${proxy.type()}")
+     }
+-    override fun responseHeadersEnd(call: Call, response: Response) = mark("headers ${response.code}")
+-    override fun responseBodyStart(call: Call) = mark("bodyStart")
+-    override fun responseBodyEnd(call: Call, byteCount: Long) = mark("bodyEnd bytes=$byteCount")
+-    override fun callFailed(call: Call, ioe: IOException) = mark("failure ${ioe.javaClass.simpleName}")
++    override fun secureConnectStart(call: Call) {
++        phase = "tls"
++        mark(if (extended) "tls_redirect" else "tls_start")
++        RedirectHandshake.begin(extended)
++        extended = false
++    }
++    override fun secureConnectEnd(call: Call, handshake: Handshake?) {
++        RedirectHandshake.begin(false)
++        mark("tls_end")
++    }
++    override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) {
++        RedirectHandshake.begin(false)
++        mark("connect_failed_${failure(ioe)}")
++    }
++    override fun connectionAcquired(call: Call, connection: Connection) {
++        phase = "request"
++        mark("acquired")
++    }
++    override fun requestHeadersEnd(call: Call, request: Request) {
++        phase = "headers"
++        mark(if (request.header("Range") == null) "sent" else "sent_range")
++    }
++    override fun responseHeadersEnd(call: Call, response: Response) = mark("http_${response.code}")
++
++    override fun followUpDecision(call: Call, networkResponse: Response, nextRequest: Request?) {
++        extended = false
++        if (!networkResponse.isRedirect || nextRequest == null) return
++        hop++
++        target = category(nextRequest.url.host)
++        phase = "redirect"
++        // Only the first new CDN handshake may use the margin. The outer deadline still wins.
++        extended = hop == 1 && target == "media" && nextRequest.isHttps && nextRequest.method == "GET" &&
++            networkResponse.request.url.isHttps && PlaybackNetworkPolicy.isMediaCdn(networkResponse.request.url.host)
++        mark("follow_${networkResponse.code}")
++    }
++    override fun responseBodyStart(call: Call) {
++        phase = "body"
++        mark("body_start")
++    }
++    override fun responseBodyEnd(call: Call, byteCount: Long) = mark("body_end_$byteCount")
++    override fun responseFailed(call: Call, ioe: IOException) = mark("response_failed_${failure(ioe)}")
++    override fun canceled(call: Call) = mark("canceled")
++    override fun callFailed(call: Call, ioe: IOException) = mark("failed_${failure(ioe)}")
+     override fun callEnd(call: Call) = mark("end")
+ 
+     private companion object {
+         val nextId = AtomicInteger()
+-        private val edges = LinkedHashMap<String, Long>()
+-        private var serial = 0L
+-        fun edgeId(host: String) = synchronized(edges) {
+-            edges[host] ?: (++serial).also {
+-                if (edges.size >= 32) edges.remove(edges.keys.first())
+-                edges[host] = it
+-            }
+-        }
+     }
+ }
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/di/MediaTlsFactory.kt
+@@ -14,12 +14,28 @@
+     return newBuilder().sslSocketFactory(MediaTlsFactory(sslSocketFactory), trust).build()
+ }
+ 
++// OkHttp 5.5 ConnectPlan invokes secureConnectStart immediately before createSocket
++// on the same thread. Pass a one-shot flag only, never retain a call or URL here.
++internal object RedirectHandshake {
++    private val pending = ThreadLocal<Boolean>()
++    fun begin(allow: Boolean) { if (allow) pending.set(true) else pending.remove() }
++    fun take(): Boolean {
++        val allow = pending.get() == true
++        pending.remove()
++        return allow
++    }
++}
++
+ private class MediaTlsFactory(private val delegate: SSLSocketFactory) : SSLSocketFactory() {
+     override fun createSocket(socket: Socket, host: String, port: Int, autoClose: Boolean): Socket {
++        val redirect = RedirectHandshake.take()
+         val tls = delegate.createSocket(socket, host, port, autoClose)
+         try {
+             if (PlaybackNetworkPolicy.isMediaCdn(host)) {
+-                tls.soTimeout = PlaybackNetworkPolicy.handshakeLimit(tls.soTimeout)
++                val current = tls.soTimeout
++                tls.soTimeout = if (redirect) {
++                    if (current == 0) 4500 else minOf(current, 4500)
++                } else PlaybackNetworkPolicy.handshakeLimit(current)
+             }
+             return tls
+         } catch (failure: Exception) {
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/FirstAudioSource.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/FirstAudioSource.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/FirstAudioSource.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/FirstAudioSource.kt
+@@ -22,9 +22,15 @@
+ 
+ internal class AudioHeaderTimeout : SocketTimeoutException("Audio headers timed out")
+ 
+-internal class AudioHeaderDeadline : Interceptor {
++internal class AudioHeaderDeadline(private val guard: MediaRedirectGuard? = null) : Interceptor {
+     override fun intercept(chain: Interceptor.Chain): Response {
+-        val request = chain.request()
++        val initial = chain.request()
++        val request = if (guard != null && initial.method == "GET" && initial.url.isHttps &&
++            PlaybackNetworkPolicy.isMediaCdn(initial.url.host)
++        ) {
++            guard.checkBeforeConnect(initial.url)
++            initial.newBuilder().tag(MediaRedirectGuard.Route::class.java, MediaRedirectGuard.Route()).build()
++        } else initial
+         val marker = request.header(OPEN_LIMIT) ?: return chain.proceed(request)
+         val clean = request.newBuilder().removeHeader(OPEN_LIMIT).build()
+         val ms = marker.toLongOrNull()?.coerceIn(1L, PlaybackNetworkPolicy.READ_MS)
+@@ -134,9 +140,20 @@
+             } catch (second: IOException) {
+                 val exhausted = AudioOpenExhausted(second, first)
+                 if (exhausted.bothHeadersTimedOut) PlaybackNetworkPolicy.rememberStall(original)
+-                PlaybackNetworkPolicy.rememberStall(url)
++                // A cancelled or explicitly refused backup is not a stalled address.
++                if (eligibleTimeout(second) && !Thread.currentThread().isInterrupted) {
++                    PlaybackNetworkPolicy.rememberStall(url)
++                }
+                 throw exhausted
+             }
++        }
++    }
++
++    private fun eligibleTimeout(error: IOException): Boolean {
++        val chain = generateSequence<Throwable>(error) { it.cause }.take(12)
++        return chain.any { it is SocketTimeoutException } && chain.none {
++            it is HttpDataSource.InvalidResponseCodeException || it is SSLException ||
++                (it is InterruptedIOException && it !is SocketTimeoutException)
+         }
+     }
+ 
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/MediaRedirectGuard.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/MediaRedirectGuard.kt
+new file mode 100644
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/MediaRedirectGuard.kt
+@@ -0,0 +1,96 @@
++package com.maxrave.media3.service.mediasourcefactory
++
++import java.net.ProtocolException
++import java.text.SimpleDateFormat
++import java.util.Locale
++import java.util.TimeZone
++import okhttp3.HttpUrl
++import okhttp3.Interceptor
++import okhttp3.Response
++import okio.ByteString
++import okio.ByteString.Companion.encodeUtf8
++
++internal class RetryDeferred(val status: Int) : ProtocolException("Media retry deferred by server")
++internal class InvalidRedirect : ProtocolException("Invalid media redirect")
++
++/** One instance per media client. No signed addresses or response bodies in shared state. */
++internal class MediaRedirectGuard(
++    private val now: () -> Long = { System.nanoTime() / 1_000_000L },
++) : Interceptor {
++    private data class Hold(val code: Int, val until: Long)
++    private val waits = LinkedHashMap<ByteString, Hold>()
++
++    // Keep redirect history on the request. OkHttp copies tags to follow-ups.
++    internal class Route {
++        private val visited = mutableSetOf<ByteString>()
++        fun accepts(from: HttpUrl, to: HttpUrl): Boolean {
++            visited.add(key(from))
++            return visited.size <= 5 && key(to) !in visited
++        }
++    }
++
++    private companion object {
++        fun key(url: HttpUrl) = url.newBuilder().fragment(null).build().toString().encodeUtf8().sha256()
++        fun holdMillis(value: String): Long? {
++            val text = value.trim()
++            if (text.isNotEmpty() && text.all { it in '0'..'9' }) {
++                return (text.toLongOrNull() ?: Long.MAX_VALUE).coerceAtMost(Long.MAX_VALUE / 2000L) * 1000L
++            }
++            val parser = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
++            parser.timeZone = TimeZone.getTimeZone("GMT")
++            parser.isLenient = false
++            val date = runCatching { parser.parse(text) }.getOrNull() ?: return null
++            return (date.time - System.currentTimeMillis()).coerceAtLeast(0L)
++        }
++    }
++
++    fun checkBeforeConnect(url: HttpUrl) = checkHold(key(url))
++
++    @Synchronized
++    private fun checkHold(key: ByteString) {
++        val wait = waits[key] ?: return
++        if (now() < wait.until) throw RetryDeferred(wait.code)
++        waits.remove(key)
++    }
++
++    @Synchronized
++    private fun hold(key: ByteString, status: Int, delay: Long) {
++        if (delay <= 0L) return
++        val until = now() + delay
++        if ((waits[key]?.until ?: Long.MIN_VALUE) >= until) return
++        waits.remove(key)
++        if (waits.size >= 64) waits.remove(waits.keys.first())
++        waits[key] = Hold(status, until)
++    }
++
++    override fun intercept(chain: Interceptor.Chain): Response {
++        val request = chain.request()
++        val route = request.tag(Route::class.java) ?: return chain.proceed(request)
++        val current = key(request.url)
++        checkHold(current)
++        val response = chain.proceed(request)
++        try {
++            if (response.isRedirect) {
++                val to = response.header("Location")?.let { request.url.resolve(it) }
++                if (to == null || !to.isHttps || !route.accepts(request.url, to)) throw InvalidRedirect()
++            }
++            if (response.code == 503 || response.code == 429 || response.code == 408) {
++                val values = response.headers("Retry-After")
++                val wait = values.mapNotNull { holdMillis(it) }.maxOrNull()
++                if (wait != null) {
++                    hold(current, response.code, wait)
++                    hold(key(chain.call().request().url), response.code, wait)
++                }
++                // OkHttp 5.5 parses decimal Retry-After with Integer.valueOf. Avoid
++                // unchecked overflow and an internal replay on conflicting headers.
++                if (values.size > 1 || values.any { it.isNotEmpty() && it.all { c -> c in '0'..'9' } && it.toIntOrNull() == null }) {
++                    return response.newBuilder().header("Retry-After", Int.MAX_VALUE.toString()).build()
++                }
++            }
++            return response
++        } catch (failure: Throwable) {
++            response.close()
++            throw failure
++        }
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
+--- a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/PlaybackNetworkPolicy.kt
+@@ -67,7 +67,8 @@
+     ): Long? {
+         val causes = generateSequence<Throwable>(failure) { it.cause }.take(12)
+         if (causes.any {
+-                it is ResolutionFailed || it is SSLHandshakeException || it is SSLPeerUnverifiedException ||
++                it is ResolutionFailed || it is RetryDeferred || it is InvalidRedirect ||
++                    it is SSLHandshakeException || it is SSLPeerUnverifiedException ||
+                     (it is InterruptedIOException && it !is SocketTimeoutException)
+             }
+         ) return -1L

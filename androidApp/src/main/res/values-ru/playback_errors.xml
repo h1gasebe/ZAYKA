@@ -1,0 +1,8 @@
+<resources>
+    <string name="playback_busy">Слишком много запросов. Подождите и нажмите «Воспроизвести».</string>
+    <string name="playback_service">Аудиосервис временно недоступен. Попробуйте позже.</string>
+    <string name="playback_link">Ссылка на аудио недоступна. Нажмите «Воспроизвести», чтобы обновить её.</string>
+    <string name="playback_decode">Не удалось декодировать аудио. Попробуйте другую запись.</string>
+    <string name="playback_network">Аудио не загружается. Проверьте соединение и нажмите «Воспроизвести».</string>
+    <string name="playback_failed">Трек не воспроизводится. Для повтора нажмите «Воспроизвести».</string>
+</resources>

@@ -331,7 +331,17 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     is ToastType.PlayerError -> {
-                        runBlocking { ComposeResUtils.getResString(ComposeResUtils.StringType.TIME_OUT_ERROR, type.error) }
+                        // Audio errors must not block the UI while resolving Compose resources.
+                        getString(
+                            when {
+                                type.error == "HTTP_429" -> R.string.playback_busy
+                                type.error == "HTTP_503" -> R.string.playback_service
+                                type.error == "HTTP_403" || type.error == "HTTP_410" -> R.string.playback_link
+                                type.error.contains("DECOD") -> R.string.playback_decode
+                                type.error.contains("TIMEOUT") || type.error.contains("NETWORK") -> R.string.playback_network
+                                else -> R.string.playback_failed
+                            },
+                        )
                     }
 
                     is ToastType.SponsorBlockSkip -> {

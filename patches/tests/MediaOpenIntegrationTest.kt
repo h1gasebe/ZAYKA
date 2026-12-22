@@ -1220,4 +1220,51 @@ class MediaOpenIntegrationTest {
             network.connectionPool.evictAll()
         }
     }
+
+    @Test
+    fun z13RedirectsRejectCyclesAndStopAfterFiveHops() {
+        fun link(n: Int, suffix: String = "") = okhttp3.Request.Builder()
+            .url("https://media.googlevideo.com/path/$n$suffix").build().url
+        val route = MediaRedirectGuard.Route()
+        assertTrue(route.accepts(link(0), link(1)))
+        assertFalse(route.accepts(link(1), link(0, "#fragment")))
+        val chain = MediaRedirectGuard.Route()
+        repeat(5) { assertTrue(chain.accepts(link(it), link(it + 1))) }
+        assertFalse(chain.accepts(link(5), link(6)))
+    }
+
+    @Test
+    fun z13CancelledAlternateDoesNotPoisonNextOpen() {
+        val link = "https://media.googlevideo.com/backup?itag=250&clen=1024"
+        val spec = DataSpec.Builder().setKey("z13").setUri(link.replace("backup", "first")).build()
+        var attempts = 0
+        var active = false
+        val raw = object : DataSource by ByteArrayDataSource(byteArrayOf(42)) {
+            override fun open(dataSpec: DataSpec): Long {
+                assertFalse(active)
+                active = true
+                if (++attempts == 2) throw java.io.InterruptedIOException("cancel")
+                throw HttpDataSource.HttpDataSourceException(
+                    SocketTimeoutException(), dataSpec,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                )
+            }
+
+            override fun close() { active = false }
+        }
+        val source = FirstAudioSource(raw, { true })
+        source.alternate = { link }
+        try {
+            source.open(spec)
+            fail("Expected interruption")
+        } catch (e: AudioOpenExhausted) {
+            assertFalse(e.bothHeadersTimedOut)
+        } finally {
+            source.close()
+        }
+        assertEquals(2, attempts)
+        assertFalse(active)
+        assertFalse(PlaybackNetworkPolicy.refreshStalled(link, 0L, false))
+    }
 }

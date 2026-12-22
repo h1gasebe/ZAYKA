@@ -1,0 +1,8 @@
+<resources>
+    <string name="playback_busy">Too many requests. Wait a little before pressing Play.</string>
+    <string name="playback_service">The audio service is temporarily unavailable. Try again later.</string>
+    <string name="playback_link">This audio link is unavailable. Press Play to request a new one.</string>
+    <string name="playback_decode">This audio format could not be played. Try a different recording.</string>
+    <string name="playback_network">Audio stopped loading. Check your connection and press Play.</string>
+    <string name="playback_failed">Could not play this track. Press Play to retry.</string>
+</resources>

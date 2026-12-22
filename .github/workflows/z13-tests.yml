@@ -1,0 +1,111 @@
+name: Z13 playback regression
+
+on:
+  push:
+    branches:
+      - codex/z13-playback-recovery
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Compile Android without packaging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Apply network changes to the pinned core submodule
+        run: |
+          test "$(git -C core rev-parse HEAD)" = "2cf99ecc23090f232dc80366fe1349b154dd501d"
+          git -C core apply --check ../patches/core-playback.patch
+          git -C core apply ../patches/core-playback.patch
+          git -C core apply --check ../patches/audio-continuation.patch
+          git -C core apply ../patches/audio-continuation.patch
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 21
+          cache: gradle
+
+      - name: Check Android application and resource references
+        run: ./gradlew :androidApp:compileDebugKotlin -PnetworkTestBuild=true --no-daemon --console=plain
+
+  media-open:
+    name: Exercise Media3 on loopback
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 21
+          cache: gradle
+      - name: Test progressive playback with real sockets
+        shell: bash
+        run: |
+          test "$(git -C core rev-parse HEAD)" = "2cf99ecc23090f232dc80366fe1349b154dd501d"
+          git -C core apply --check ../patches/core-playback.patch
+          git -C core apply ../patches/core-playback.patch
+          git -C core apply --check ../patches/audio-continuation.patch
+          git -C core apply ../patches/audio-continuation.patch
+          # JVM test sandbox only. No added dependency or manifest change in the APK.
+          module=core/media/media3
+          cat >> "$module/build.gradle.kts" <<'KOTLIN'
+
+          android.testOptions.unitTests.isIncludeAndroidResources = true
+          dependencies { testImplementation("org.robolectric:robolectric:4.18.1") }
+          tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+              systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+          }
+          KOTLIN
+          cp patches/tests/MediaOpenIntegrationTest.kt "$module/src/test/java/com/maxrave/media3/service/mediasourcefactory/"
+          ./gradlew :media3:testDebugUnitTest --tests '*MediaOpenIntegrationTest' --tests '*PlaybackNetworkPolicyTest' --no-daemon --console=plain
+      - name: Report timings
+        if: always()
+        run: |
+          grep -hE '<testsuite |MEDIA_TEST |<failure ' core/media/media3/build/test-results/testDebugUnitTest/*Test.xml | cut -c1-400
+
+  artwork-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 21
+          cache: gradle
+      - name: Test Coil artwork cache and fallback
+        run: |
+          test "$(git -C core rev-parse HEAD)" = "2cf99ecc23090f232dc80366fe1349b154dd501d"
+          git -C core apply --check ../patches/core-playback.patch
+          git -C core apply ../patches/core-playback.patch
+          git -C core apply --check ../patches/audio-continuation.patch
+          git -C core apply ../patches/audio-continuation.patch
+          # Isolate this JVM fixture in the CI checkout. The pinned upstream
+          # librarysync/SyncSupportTest passes null to a non-null parameter.
+          cat >> core/data/build.gradle.kts <<'KOTLIN'
+
+          kotlin.sourceSets.named("jvmTest") {
+              kotlin.setSrcDirs(listOf("src/artworkTest/kotlin"))
+          }
+          KOTLIN
+          tests=core/data/src/artworkTest/kotlin/com/maxrave/data/mapping
+          mkdir -p "$tests"
+          cp patches/tests/TrackArtworkMappingTest.kt patches/tests/AudioIdentityTest.kt "$tests/"
+          ./gradlew :data:jvmTest --tests '*TrackArtworkMappingTest' --tests '*AudioIdentityTest' :composeApp:jvmTest --tests '*NetworkFirstInterceptorTest' --no-daemon --console=plain
+      - name: Report artwork tests
+        if: always()
+        run: |
+          grep -hE '<testsuite |<failure ' core/data/build/test-results/jvmTest/*TrackArtworkMappingTest.xml core/data/build/test-results/jvmTest/*AudioIdentityTest.xml composeApp/build/test-results/jvmTest/*NetworkFirstInterceptorTest.xml | cut -c1-400
