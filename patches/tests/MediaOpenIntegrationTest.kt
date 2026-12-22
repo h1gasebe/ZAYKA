@@ -334,6 +334,7 @@ class MediaOpenIntegrationTest {
 
     @Config(shadows = [ClockedPcmTrack::class])
     @Test fun z13ReadyDoesNotRearmSourceRefresh() = switchTrial("repeat403", 0)
+    @Config(shadows = [ClockedPcmTrack::class])
     @Test fun explicitPlayAfterStalledOpenRetriesSameTrackOnce() = switchTrial("manualRetry", 0)
 
     private fun switchTrial(scenario: String, sample: Int) {
@@ -693,9 +694,13 @@ class MediaOpenIntegrationTest {
     @Config(shadows = [ClockedPcmTrack::class])
     @Test fun playerRecoversAfterCacheHole503() = resumePartial(true, false, playerTrial = true)
 
+    @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun z13ExoPlayerRenewsAfterShortWindowAndFinishes() =
+        resumePartial(true, false, playerTrial = true, shortWindow = true)
+
     private fun resumePartial(
         prefixOnDisk: Boolean, reject: Boolean, playerTrial: Boolean = false, control: Boolean = false,
-        truncated: Boolean = false,
+        truncated: Boolean = false, shortWindow: Boolean = false,
     ) {
         val app = RuntimeEnvironment.getApplication()
         val database = androidx.media3.database.StandaloneDatabaseProvider(app)
@@ -706,8 +711,11 @@ class MediaOpenIntegrationTest {
         val offline = cache()
         val disk = cache()
         val key = "test-audio"
-        val bytes = pcmWave()
+        val seconds = if (shortWindow) 25 else 2
+        val bytes = pcmWave(seconds)
+        val suffix = if (shortWindow) "?itag=251&clen=" + bytes.size else ""
         val boundary = 32768
+        val cut = 2 * AudioWindows.WINDOW.toInt() - 16
         val requests = ConcurrentLinkedQueue<String>()
         val ranges = ConcurrentLinkedQueue<String>()
         val local = OkHttpClient.Builder().retryOnConnectionFailure(false)
@@ -727,11 +735,11 @@ class MediaOpenIntegrationTest {
                 val base = "http://127.0.0.1:" + server.localPort
                 server.soTimeout = 5000
                 val peer = thread(isDaemon = true) {
-                    repeat(if (reject || control) 1 else 2) {
+                    repeat(if (shortWindow) 3 else if (reject || control) 1 else 2) {
                         server.accept().use { socket ->
                             socket.soTimeout = 4000
                             val input = socket.getInputStream().bufferedReader()
-                            val path = input.readLine().split(" ")[1]
+                            val path = input.readLine().split(" ")[1].substringBefore('?')
                             requests.add(path)
                             var range = ""
                             while (true) {
@@ -741,7 +749,17 @@ class MediaOpenIntegrationTest {
                             }
                             ranges.add(range)
                             val out = socket.getOutputStream()
-                            if (path == "/old" && prefixOnDisk && !control) {
+                            if (shortWindow) {
+                                val from = range.substringAfter("bytes=").substringBefore('-').toInt()
+                                val last = range.substringAfter('-').toIntOrNull() ?: bytes.lastIndex
+                                val end = minOf(last, bytes.lastIndex)
+                                val short = path == "/old" && from > boundary
+                                val length = if (short) "" else "Content-Length: " + (end - from + 1) + "\r\n"
+                                out.write(("HTTP/1.1 206 Partial Content\r\nConnection: close\r\n" + length +
+                                    "Content-Range: bytes $from-$end/" + bytes.size + "\r\n\r\n").toByteArray())
+                                out.write(bytes, from, if (short) cut - from else end - from + 1)
+                                out.flush()
+                            } else if (path == "/old" && prefixOnDisk && !control) {
                                 val hint = if (reject) "Retry-After: 60\r\n" else ""
                                 out.write(("HTTP/1.1 503 Service Unavailable\r\n" + hint +
                                     "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
@@ -757,7 +775,8 @@ class MediaOpenIntegrationTest {
                         }
                     }
                 }
-                val net = OkHttpDataSource.Factory(local)
+                val http = OkHttpDataSource.Factory(local)
+                val net = if (shortWindow) DataSource.Factory { AudioWindows(http.createDataSource()) { true } } else http
                 val inner = androidx.media3.datasource.cache.CacheDataSource.Factory()
                     .setCache(disk).setUpstreamDataSourceFactory(net)
                 val outer = androidx.media3.datasource.cache.CacheDataSource.Factory()
@@ -768,10 +787,10 @@ class MediaOpenIntegrationTest {
                     val format = com.maxrave.domain.data.entities.NewFormatEntity(
                         videoId = key, itag = 251, mimeType = "audio/wav", codecs = "pcm",
                         bitrate = 705600, sampleRate = 44100, contentLength = bytes.size.toLong(),
-                        loudnessDb = null, lengthSeconds = 2, playbackTrackingVideostatsPlaybackUrl = null,
+                        loudnessDb = null, lengthSeconds = seconds, playbackTrackingVideostatsPlaybackUrl = null,
                         playbackTrackingAtrUrl = null, playbackTrackingVideostatsWatchtimeUrl = null,
                         expiredTime = com.maxrave.domain.extension.now().plusSeconds(120L),
-                        cpn = null, audioUrl = base + "/old",
+                        cpn = null, audioUrl = base + "/old" + suffix,
                     )
                     val renewals = java.util.concurrent.atomic.AtomicInteger()
                     // Stub only catalogue and settings. The resolver, caches, renderer and loader are real.
@@ -783,7 +802,7 @@ class MediaOpenIntegrationTest {
                             "getStream" -> {
                                 check(args?.contains(format) == true)
                                 renewals.incrementAndGet()
-                                flowOf(base + "/new")
+                                flowOf(base + "/new" + suffix)
                             }
                             else -> error("unexpected repository call " + method.name)
                         }
@@ -819,7 +838,7 @@ class MediaOpenIntegrationTest {
                             .setUri(base + "/old").setMediaId(key).setCustomCacheKey(key).build())
                         player.prepare()
                         player.play()
-                        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+                        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(if (shortWindow) 32L else 12L)
                         while (System.nanoTime() < until && player.playbackState != Player.STATE_ENDED &&
                             player.playerError == null) {
                             main.idleFor(java.time.Duration.ofMillis(10))
@@ -830,11 +849,18 @@ class MediaOpenIntegrationTest {
                             player.playbackState + " duration=" + player.duration)
                         assertTrue(fatal.isEmpty())
                         assertNull(player.playerError)
-                        assertEquals(if (control) emptyList<Int>() else listOf(503), loads.toList())
                         assertEquals(if (control) 0 else 1, renewals.get())
-                        assertEquals(if (control) listOf("/old") else listOf("/old", "/new"), requests.toList())
-                        assertTrue(ranges.all { it.startsWith("bytes=" + boundary + "-") })
-                        assertEquals(2000L, player.duration)
+                        if (shortWindow) {
+                            assertEquals(listOf(-1), loads.toList())
+                            assertEquals(listOf("/old", "/old", "/new"), requests.toList())
+                            assertEquals(listOf(boundary, boundary + AudioWindows.WINDOW.toInt(), cut),
+                                ranges.map { it.substringAfter("bytes=").substringBefore('-').toInt() })
+                        } else {
+                            assertEquals(if (control) emptyList<Int>() else listOf(503), loads.toList())
+                            assertEquals(if (control) listOf("/old") else listOf("/old", "/new"), requests.toList())
+                            assertTrue(ranges.all { it.startsWith("bytes=" + boundary + "-") })
+                        }
+                        assertEquals(seconds * 1000L, player.duration)
                         assertEquals(Player.STATE_ENDED, player.playbackState)
                         assertTrue(disk.isCached(key, 0L, bytes.size.toLong()))
                     } finally {
