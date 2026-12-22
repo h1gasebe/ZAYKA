@@ -1,0 +1,295 @@
+diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
+index 98c68ff..6cff082 100644
+--- a/androidApp/build.gradle.kts
++++ b/androidApp/build.gradle.kts
+@@ -104,7 +104,7 @@ android {
+         }
+         debug {
+             isMinifyEnabled = false
+-            applicationIdSuffix = ".dev"
++            applicationIdSuffix = if (providers.gradleProperty("networkTestBuild").isPresent) ".dev.nettest10fix2" else ".dev"
+             versionNameSuffix = "-dev"
+         }
+     }
+diff --git a/androidApp/src/debug/res/values/app_name.xml b/androidApp/src/debug/res/values/app_name.xml
+index a279775..56324e6 100644
+--- a/androidApp/src/debug/res/values/app_name.xml
++++ b/androidApp/src/debug/res/values/app_name.xml
+@@ -1,3 +1,3 @@
+ <resources>
+-    <string name="app_name">SimpMusic Dev</string>
++    <string name="app_name">SimpMusic Network 10.2</string>
+ </resources>
+\ No newline at end of file
+diff --git a/androidApp/src/main/java/com/maxrave/simpmusic/SimpMusicApplication.kt b/androidApp/src/main/java/com/maxrave/simpmusic/SimpMusicApplication.kt
+index fa94ca5..0ad95e3 100644
+--- a/androidApp/src/main/java/com/maxrave/simpmusic/SimpMusicApplication.kt
++++ b/androidApp/src/main/java/com/maxrave/simpmusic/SimpMusicApplication.kt
+@@ -1,5 +1,9 @@
+ package com.maxrave.simpmusic
+ 
++import com.maxrave.simpmusic.network.AndroidYoutubeDpiBypass
++import com.maxrave.simpmusic.viewModel.YOUTUBE_DPI_BYPASS_KEY
++import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.flow.distinctUntilChanged
+ import android.annotation.SuppressLint
+ import android.app.Application
+ import android.database.CursorWindow
+@@ -56,6 +60,7 @@ class SimpMusicApplication :
+ 
+     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+     private val dataStoreManager: DataStoreManager by inject()
++    private val youtubeDpiBypass by lazy { AndroidYoutubeDpiBypass(this) }
+     private lateinit var autoBackupScheduler: AutoBackupScheduler
+ 
+     override fun onCreate() {
+@@ -79,6 +84,13 @@ class SimpMusicApplication :
+             )
+             loadKoinModules(viewModelModule)
+         }
++        applicationScope.launch {
++            dataStoreManager.getString(YOUTUBE_DPI_BYPASS_KEY)
++                .map { it == "TRUE" }
++                .distinctUntilChanged()
++                .collect { enabled -> youtubeDpiBypass.setEnabled(enabled) }
++        }
++
+         // provide custom configuration
+         val workConfig =
+             Configuration
+diff --git a/composeApp/build.gradle.kts b/composeApp/build.gradle.kts
+index 883ffdf..d3480d0 100644
+--- a/composeApp/build.gradle.kts
++++ b/composeApp/build.gradle.kts
+@@ -5,6 +5,7 @@ import com.codingfeline.buildkonfig.compiler.FieldSpec.Type.STRING
+ import org.gradle.api.file.RelativePath
+ import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
+ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
++import java.io.File
+ import java.net.URI
+ import java.security.MessageDigest
+ import java.util.Properties
+@@ -17,6 +18,35 @@ val isFullBuild: Boolean =
+         false
+     }
+ 
++// Pin the Android ByeDPI AAR and verify its release digest before it becomes a build input.
++// The artifact is kept in build/ rather than committed into the app source tree.
++val byedpiVersion = "0.1.2"
++val byedpiSha256 = "904b1bdb05ad555f3901264c4555c9a024997e2112cfd66eb95ae0a2a2ad4ee7"
++val byedpiAar = layout.buildDirectory.file("libs/libbyedpi-android-v$byedpiVersion.aar")
++val downloadByedpi = tasks.register<Exec>("downloadByedpiAndroid") {
++    val target = byedpiAar.get().asFile.absolutePath
++    val url = "https://github.com/oviron/libbyedpi-android/releases/download/v$byedpiVersion/libbyedpi-android-v$byedpiVersion.aar"
++    inputs.property("byedpiVersion", byedpiVersion)
++    inputs.property("byedpiSha256", byedpiSha256)
++    // Exec is configuration-cache compatible. It runs each build, but only downloads when the
++    // cached artifact is missing or its pinned digest no longer matches.
++    commandLine(
++        "bash",
++        "-c",
++        """
++        set -euo pipefail
++        mkdir -p '${File(target).parent}'
++        if [[ ! -f '$target' ]] || ! printf '%s  %s\n' '$byedpiSha256' '$target' | sha256sum --check --status; then
++            temporary='${target}.part'
++            rm -f "${'$'}temporary"
++            curl --fail --location --retry 3 --retry-all-errors '$url' -o "${'$'}temporary"
++            printf '%s  %s\n' '$byedpiSha256' "${'$'}temporary" | sha256sum --check --status
++            mv "${'$'}temporary" '$target'
++        fi
++        """.trimIndent(),
++    )
++}
++
+ plugins {
+     alias(libs.plugins.kotlin.multiplatform)
+     alias(libs.plugins.compose.multiplatform)
+@@ -78,6 +108,7 @@ kotlin {
+             implementation(koinBom)
+         }
+         androidMain.dependencies {
++            implementation(files(byedpiAar).builtBy(downloadByedpi))
+             implementation(libs.commons.io)
+             // Was in commonMain; androidx ui-tooling-preview ships no iOS variant.
+             implementation(libs.ui.tooling.preview)
+diff --git a/composeApp/src/androidMain/kotlin/com/maxrave/simpmusic/network/AndroidYoutubeDpiBypass.kt b/composeApp/src/androidMain/kotlin/com/maxrave/simpmusic/network/AndroidYoutubeDpiBypass.kt
+new file mode 100644
+index 0000000..520fbde
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/com/maxrave/simpmusic/network/AndroidYoutubeDpiBypass.kt
+@@ -0,0 +1,92 @@
++package com.maxrave.simpmusic.network
++
++import com.maxrave.ktorext.network.AppProxySelector
++import android.content.Context
++import android.util.Log
++import io.github.oviron.libbyedpi.ByeDpi
++import io.github.oviron.libbyedpi.ByeDpiConfig
++import com.maxrave.logger.Logger
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import java.net.InetAddress
++import java.net.ServerSocket
++
++/**
++ * App-scoped YouTube DPI workaround. ByeDPI listens on loopback as a SOCKS5 proxy; this does not
++ * create an Android VPN and does not route traffic belonging to other apps.
++ */
++class AndroidYoutubeDpiBypass(context: Context) {
++    private val appContext = context.applicationContext
++    private val mutex = Mutex()
++
++    private var port = 0
++
++    suspend fun setEnabled(shouldEnable: Boolean) = mutex.withLock {
++        if (shouldEnable) {
++            try {
++                if (!ByeDpi.isLoaded()) {
++                    ByeDpi.load(appContext.applicationInfo.nativeLibraryDir)
++                }
++                val current = ByeDpi.state.value
++                if (current !is ByeDpi.State.Running) {
++                    if (current !is ByeDpi.State.Idle && current !is ByeDpi.State.Failed) {
++                        ByeDpi.stop()
++                    }
++                    // Coexist with other installations. Publish the endpoint only after JNI binds.
++                    port = ServerSocket(0, 1, InetAddress.getByName(LOOPBACK)).use { it.localPort }
++                    ByeDpi.start(
++                        ByeDpiConfig(
++                            listOf(
++                                "-i", LOOPBACK,
++                                "-p", port.toString(),
++                                // Force IPv4 for the upstream connection: emulators and some
++                                // providers have an unusable IPv6 route that otherwise times out.
++                                "--no-ipv6",
++                                // The media clients use TCP. Apply the tested incremental split
++                                // on the first attempt instead of waiting for a reset.
++                                "--no-udp", "-d1", "-s1+s", "-s3+s", "-s6+s",
++                                "-s9+s", "-s12+s", "-s15+s", "-s20+s", "-s30+s",
++                            ),
++                        ),
++                    )
++                }
++                check(port > 0 && ByeDpi.state.value is ByeDpi.State.Running)
++                val reported = java.util.concurrent.atomic.AtomicBoolean()
++                AppProxySelector.setYoutubeProxy(port) {
++                    val running = ByeDpi.state.value is ByeDpi.State.Running
++                    if (running && reported.compareAndSet(false, true)) {
++                        Logger.i(TAG, "Selected local SOCKS5 for media traffic")
++                    }
++                    running
++                }
++                Logger.i(TAG, "ByeDPI is RUNNING on loopback for YouTube traffic")
++                Log.i(TAG, "YouTube DPI bypass is running on loopback")
++            } catch (cancelled: CancellationException) {
++                AppProxySelector.clearYoutubeProxy()
++                throw cancelled
++            } catch (error: Exception) {
++                AppProxySelector.clearYoutubeProxy()
++                Logger.e(TAG, "ByeDPI START FAILED: ${error.javaClass.simpleName}")
++                Log.e(TAG, "Could not start the local ByeDPI proxy; YouTube requests will use the normal route", error)
++            }
++        } else {
++            // Stop routing through the proxy before shutting down its listener.
++            AppProxySelector.clearYoutubeProxy()
++            if (ByeDpi.isLoaded() && ByeDpi.state.value !is ByeDpi.State.Idle) {
++                try {
++                    ByeDpi.stop()
++                } catch (cancelled: CancellationException) {
++                    throw cancelled
++                } catch (failure: Exception) {
++                    Log.w(TAG, "Could not stop the local ByeDPI proxy cleanly", failure)
++                }
++            }
++        }
++    }
++
++    private companion object {
++        const val TAG = "YouTubeDpiBypass"
++        const val LOOPBACK = "127.0.0.1"
++    }
++}
+diff --git a/composeApp/src/commonMain/composeResources/values-ru/strings.xml b/composeApp/src/commonMain/composeResources/values-ru/strings.xml
+index 7136249..8ef5e0b 100644
+--- a/composeApp/src/commonMain/composeResources/values-ru/strings.xml
++++ b/composeApp/src/commonMain/composeResources/values-ru/strings.xml
+@@ -1211,4 +1211,6 @@
+     <string name="app_icon_minimalism_dark">Тёмный Минимализм</string>
+     <string name="app_icon_pixel">Пиксель</string>
+     <string name="app_icon_close_warning">Изменение значка приложения закроет ваше приложение. Открыть его снова с нового значка. Вы уверены?</string>
++    <string name="youtube_dpi_bypass">Обход DPI для YouTube (Android)</string>
++    <string name="youtube_dpi_bypass_description">Встроенный ByeDPI направляет запросы YouTube через локальный SOCKS-прокси приложения. Ручной прокси имеет приоритет. IP остаётся видимым. Блокировка DNS/IP может сохраниться.</string>
+ </resources>
+diff --git a/composeApp/src/commonMain/composeResources/values/strings.xml b/composeApp/src/commonMain/composeResources/values/strings.xml
+index 1aa3c9b..dbebfb4 100644
+--- a/composeApp/src/commonMain/composeResources/values/strings.xml
++++ b/composeApp/src/commonMain/composeResources/values/strings.xml
+@@ -1402,4 +1402,6 @@
+     <string name="help_report_bug_description">GitHub issues</string>
+     <string name="help_reddit">Reddit</string>
+     <string name="help_reddit_description">r/simpmusic_app</string>
++    <string name="youtube_dpi_bypass">YouTube DPI bypass (Android)</string>
++    <string name="youtube_dpi_bypass_description">Use embedded ByeDPI through an in-app SOCKS proxy for YouTube only. No VPN; no encryption or IP masking. DNS/IP-level blocks may remain.</string>
+ </resources>
+diff --git a/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/ui/screen/home/SettingScreen.kt b/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/ui/screen/home/SettingScreen.kt
+index 4c793f8..4b5c1a2 100644
+--- a/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/ui/screen/home/SettingScreen.kt
++++ b/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/ui/screen/home/SettingScreen.kt
+@@ -1,5 +1,9 @@
+ package com.maxrave.simpmusic.ui.screen.home
+ 
++import simpmusic.composeapp.generated.resources.youtube_dpi_bypass
++import simpmusic.composeapp.generated.resources.youtube_dpi_bypass_description
++import com.maxrave.simpmusic.viewModel.YOUTUBE_DPI_BYPASS_KEY
++import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
+ import androidx.compose.animation.AnimatedVisibility
+ import androidx.compose.animation.Crossfade
+ import androidx.compose.animation.fadeIn
+@@ -723,6 +727,10 @@ fun SettingScreen(
+     val lastCheckUpdate by viewModel.lastCheckForUpdate.collectAsStateWithLifecycle()
+     val explicitContentEnabled by viewModel.explicitContentEnabled.collectAsStateWithLifecycle()
+     val usingProxy by viewModel.usingProxy.collectAsStateWithLifecycle()
++    val dataStoreManager: DataStoreManager = koinInject()
++    val youtubeDpiBypassEnabled by remember {
++        dataStoreManager.getString(YOUTUBE_DPI_BYPASS_KEY).map { it == TRUE }
++    }.collectAsStateWithLifecycle(initialValue = false)
+     val proxyType by viewModel.proxyType.collectAsStateWithLifecycle()
+     val proxyHost by viewModel.proxyHost.collectAsStateWithLifecycle()
+     val proxyPort by viewModel.proxyPort.collectAsStateWithLifecycle()
+@@ -1595,6 +1603,21 @@ fun SettingScreen(
+                             },
+                         onClick = { showSecureDnsDialog = true },
+                     )
++                    if (getPlatform() == Platform.Android) {
++                        SettingItem(
++                            title = stringResource(Res.string.youtube_dpi_bypass),
++                            subtitle = stringResource(Res.string.youtube_dpi_bypass_description),
++                            switch =
++                                youtubeDpiBypassEnabled to { enabled ->
++                                    coroutineScope.launch {
++                                        dataStoreManager.putString(
++                                            YOUTUBE_DPI_BYPASS_KEY,
++                                            if (enabled) TRUE else FALSE,
++                                        )
++                                    }
++                                },
++                        )
++                    }
+                     SettingItem(
+                         title = stringResource(Res.string.proxy),
+                         subtitle = stringResource(Res.string.proxy_description),
+diff --git a/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/viewModel/SettingsViewModel.kt b/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/viewModel/SettingsViewModel.kt
+index 8ef01a6..23de364 100644
+--- a/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/viewModel/SettingsViewModel.kt
++++ b/composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/viewModel/SettingsViewModel.kt
+@@ -119,6 +119,8 @@ const val SYSTEM_FONT_KEY = "system_font"
+ const val ANIMATED_LYRICS_BACKGROUND_KEY = "animated_lyrics_background"
+ const val LYRICS_BACKGROUND_PULSE_KEY = "lyrics_background_pulse"
+ 
++const val YOUTUBE_DPI_BYPASS_KEY = "youtube_dpi_bypass_enabled"
++
+ class SettingsViewModel(
+     private val dataStoreManager: DataStoreManager,
+     private val commonRepository: CommonRepository,

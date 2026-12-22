@@ -1,0 +1,289 @@
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
+index 5687441..095cf46 100644
+--- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
+@@ -87,7 +87,6 @@ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.runBlocking
+ import com.maxrave.ktorext.network.applyAppNetwork
+ import okhttp3.OkHttpClient
+-import okhttp3.logging.HttpLoggingInterceptor
+ import org.koin.android.ext.koin.androidApplication
+ import org.koin.android.ext.koin.androidContext
+ import org.koin.core.context.loadKoinModules
+@@ -586,12 +585,9 @@ private fun provideHttpDataSourceFactory(context: Context): DataSource.Factory =
+                 .applyAppNetwork()
+                 .connectTimeout(30.seconds)
+                 .readTimeout(30.seconds)
+-                .addInterceptor(
+-                    HttpLoggingInterceptor()
+-                        .apply {
+-                            level = HttpLoggingInterceptor.Level.HEADERS
+-                        },
+-                ).build(),
++                .eventListenerFactory {
++                    MediaCallTrace(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
++                }.build(),
+         ),
+     )
+ 
+diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
+new file mode 100644
+index 0000000..fb4275a
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
+@@ -0,0 +1,98 @@
++package com.maxrave.media3.di
++
++import android.os.SystemClock
++import android.util.Log
++import okhttp3.*
++import java.io.IOException
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Proxy
++import java.net.SocketTimeoutException
++import java.net.UnknownHostException
++import java.util.concurrent.atomic.AtomicInteger
++import javax.net.ssl.SSLException
++
++/** One listener per call. Only fixed labels, counters, durations and HTTP status are emitted. */
++internal class MediaCallTrace(private val debug: Boolean = true) : EventListener() {
++    private val id = if (debug) nextId.incrementAndGet() else 0
++    private val start = if (debug) SystemClock.elapsedRealtime() else 0L
++    @Volatile private var hop = 0
++    @Volatile private var connection = 0
++    @Volatile private var phase = "start"
++    @Volatile private var target = "other"
++
++    private fun category(host: String) = if (host == "googlevideo.com" || host.endsWith(".googlevideo.com")) "media" else "other"
++
++    private fun mark(event: String) {
++        if (!debug) return
++        val now = SystemClock.elapsedRealtime()
++        Log.d("SimpTransport", "id=$id t=$now ms=${now-start} hop=$hop conn=$connection target=$target phase=$phase event=$event")
++    }
++
++    private fun failure(e: IOException): String = when {
++        e is UnknownHostException -> "DNS"
++        e is SSLException || e is javax.net.ssl.SSLPeerUnverifiedException -> "TLS"
++        e is SocketTimeoutException -> "${phase}_timeout"
++        phase == "body" -> "BODY_BROKEN"
++        phase == "tls" -> "TLS"
++        phase == "tcp" -> "TCP"
++        e is java.net.ProtocolException && hop > 0 -> "REDIRECT"
++        else -> "IO"
++    }
++
++    override fun callStart(call: Call) {
++        target = category(call.request().url.host)
++        mark("start")
++    }
++    override fun dnsStart(call: Call, domainName: String) {
++        phase = "dns"
++        mark("dnsStart")
++    }
++    override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) = mark("dnsEnd")
++
++    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
++        connection++
++        phase = "tcp"
++        mark("connect_${proxy.type()}")
++    }
++    override fun secureConnectStart(call: Call) {
++        phase = "tls"
++        mark(if (hop > 0) "tls_redirect" else "tls_start")
++    }
++    override fun secureConnectEnd(call: Call, handshake: Handshake?) {
++        mark("tls_end")
++    }
++    override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) {
++        mark("connect_failed_${failure(ioe)}")
++    }
++    override fun connectionAcquired(call: Call, connection: Connection) {
++        phase = "request"
++        mark("acquired_${connection.route().proxy.type()}")
++    }
++    override fun requestHeadersEnd(call: Call, request: Request) {
++        phase = "headers"
++        mark(if (request.header("Range") == null) "sent" else "sent_range")
++    }
++    override fun responseHeadersEnd(call: Call, response: Response) = mark("http_${response.code}")
++
++    override fun followUpDecision(call: Call, networkResponse: Response, nextRequest: Request?) {
++        if (!networkResponse.isRedirect || nextRequest == null) return
++        hop++
++        target = category(nextRequest.url.host)
++        phase = "redirect"
++        mark("follow_${networkResponse.code}")
++    }
++    override fun responseBodyStart(call: Call) {
++        phase = "body"
++        mark("body_start")
++    }
++    override fun responseBodyEnd(call: Call, byteCount: Long) = mark("body_end_$byteCount")
++    override fun responseFailed(call: Call, ioe: IOException) = mark("response_failed_${failure(ioe)}")
++    override fun canceled(call: Call) = mark("canceled")
++    override fun callFailed(call: Call, ioe: IOException) = mark("failed_${failure(ioe)}")
++    override fun callEnd(call: Call) = mark("end")
++
++    private companion object {
++        val nextId = AtomicInteger()
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/di/YoutubeProxyTest.kt b/media/media3/src/test/java/com/maxrave/media3/di/YoutubeProxyTest.kt
+new file mode 100644
+index 0000000..f5acfdb
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/di/YoutubeProxyTest.kt
+@@ -0,0 +1,84 @@
++package com.maxrave.media3.di
++
++import com.maxrave.ktorext.network.AppNetwork
++import com.maxrave.ktorext.network.AppProxy
++import com.maxrave.ktorext.network.AppProxySelector
++import com.maxrave.ktorext.network.NetworkSettings
++import com.maxrave.ktorext.network.ProxyKind
++import com.maxrave.ktorext.network.applyAppNetwork
++import okhttp3.OkHttpClient
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertSame
++import org.junit.Before
++import org.junit.Test
++import java.net.InetSocketAddress
++import java.net.Proxy
++import java.net.URI
++
++class YoutubeProxyTest {
++    private val client = OkHttpClient.Builder().applyAppNetwork().build()
++    private val local = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 46124))
++    private fun route(host: String) = client.proxySelector.select(URI("https://$host/")).single()
++
++    @Before
++    @After
++    fun resetNetwork() {
++        AppProxySelector.clearYoutubeProxy()
++        AppNetwork.update(NetworkSettings())
++    }
++
++    @Test fun offOnOffWithSameClient() {
++        assertSame(AppProxySelector, client.proxySelector)
++        assertSame(Proxy.NO_PROXY, route("music.youtube.com"))
++        AppProxySelector.setYoutubeProxy(46124) { true }
++        assertEquals(local, route("music.youtube.com"))
++        AppProxySelector.clearYoutubeProxy()
++        assertSame(Proxy.NO_PROXY, route("music.youtube.com"))
++    }
++
++    @Test fun mediaRedirectAndImages() {
++        AppProxySelector.setYoutubeProxy(46124) { true }
++        for (host in listOf("youtube.com", "youtubei.googleapis.com", "rr1.googlevideo.com", "RR2.GOOGLEVIDEO.com", "i.ytimg.com", "yt3.googleusercontent.com")) {
++            assertEquals(local, route(host))
++        }
++    }
++
++    @Test fun otherOriginsAndLanAreUnchanged() {
++        AppProxySelector.setYoutubeProxy(46124) { error("must not consult the listener") }
++        for (host in listOf("notyoutube.com", "youtube.com.example.org", "googlevideo.com.example.org", "googleusercontent.com", "example.org", "127.0.0.1", "localhost")) {
++            assertSame(Proxy.NO_PROXY, route(host))
++        }
++    }
++
++    @Test fun stoppedListenerIsNotReused() {
++        var running = true
++        AppProxySelector.setYoutubeProxy(46124) { running }
++        assertEquals(local, route("youtube.com"))
++        running = false
++        assertSame(Proxy.NO_PROXY, route("youtube.com"))
++    }
++
++    @Test fun manualProxyWins() {
++        AppProxySelector.setYoutubeProxy(46124) { error("manual proxy should win") }
++        for (kind in listOf(ProxyKind.HTTP, ProxyKind.SOCKS)) {
++            AppNetwork.update(NetworkSettings(proxy = AppProxy(kind, "proxy.example.org", 8080)))
++            val proxy = route("music.youtube.com")
++            assertEquals(kind.name, proxy.type().name)
++            assertEquals(8080, (proxy.address() as InetSocketAddress).port)
++        }
++    }
++
++    @Test fun offlineKeepsTheStockClosedRoute() {
++        AppNetwork.update(NetworkSettings(offlineOnly = true))
++        val blocked = route("rr2.googlevideo.com")
++        assertEquals(1, (blocked.address() as InetSocketAddress).port)
++        AppProxySelector.setYoutubeProxy(46124) { error("offline should win") }
++        assertEquals(blocked, route("rr2.googlevideo.com"))
++    }
++
++    @Test(expected = IllegalArgumentException::class)
++    fun invalidPortRejected() {
++        AppProxySelector.setYoutubeProxy(0) { true }
++    }
++}
+diff --git a/service/ktorExt/src/androidMain/kotlin/com/maxrave/ktorext/network/AppOkHttp.kt b/service/ktorExt/src/androidMain/kotlin/com/maxrave/ktorext/network/AppOkHttp.kt
+index e98deb5..b59a83d 100644
+--- a/service/ktorExt/src/androidMain/kotlin/com/maxrave/ktorext/network/AppOkHttp.kt
++++ b/service/ktorExt/src/androidMain/kotlin/com/maxrave/ktorext/network/AppOkHttp.kt
+@@ -26,7 +26,7 @@ import java.util.Collections
+ import java.util.WeakHashMap
+ import java.util.concurrent.atomic.AtomicInteger
+ 
+-// Keep this file identical to the jvmMain copy.
++// Android adds an optional app-local route in AppProxySelector.
+ 
+ /**
+  * Puts the app's network settings on an OkHttp client: Secure DNS, the proxy (with its account when
+@@ -128,6 +128,44 @@ object AppDns : Dns {
+ 
+ /** The proxy in use for every host except the local network. */
+ object AppProxySelector : ProxySelector() {
++    private class YoutubeRoute(val port: Int, val running: () -> Boolean) {
++        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
++    }
++
++    @Volatile
++    private var youtube: YoutubeRoute? = null
++
++    /** Called only after the app's local listener has bound its port. */
++    fun setYoutubeProxy(port: Int, running: () -> Boolean) {
++        require(port in 1..65535)
++        youtube = YoutubeRoute(port, running)
++        AppConnections.evictAll()
++    }
++
++    fun clearYoutubeProxy() {
++        if (youtube == null) return
++        youtube = null
++        AppConnections.evictAll()
++    }
++
++    private fun youtubeRoute(host: String): List<Proxy> {
++        val route = youtube ?: return NO_PROXY
++        val name = host.lowercase()
++        if (YOUTUBE_HOSTS.none { name == it || name.endsWith(".$it") } || !route.running()) return NO_PROXY
++        return listOf(route.proxy)
++    }
++
++    private val YOUTUBE_HOSTS = setOf(
++        "youtube.com",
++        "youtube-nocookie.com",
++        "youtube.googleapis.com",
++        "youtubei.googleapis.com",
++        "googlevideo.com",
++        "ytimg.com",
++        "yt3.googleusercontent.com",
++        "youtu.be",
++    )
++
+     override fun select(uri: URI?): List<Proxy> {
+         val host = uri?.host ?: return NO_PROXY
+         if (isLocalHost(host)) return NO_PROXY
+@@ -136,7 +174,7 @@ object AppProxySelector : ProxySelector() {
+         // closed local port fails the hop with nothing leaving the device, IP-literal hosts included.
+         val settings = AppNetwork.current
+         if (settings.offlineOnly) return OFFLINE_PROXY
+-        val proxy = settings.proxy ?: return NO_PROXY
++        val proxy = settings.proxy ?: return youtubeRoute(host)
+         if (proxy.kind == ProxyKind.HTTP) {
+             // OkHttp resolves an HTTP proxy's name with its Dns, i.e. AppDns.
+             return listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(proxy.host, proxy.port)))
