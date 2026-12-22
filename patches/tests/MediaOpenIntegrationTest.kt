@@ -333,6 +333,7 @@ class MediaOpenIntegrationTest {
     }
 
     @Config(shadows = [ClockedPcmTrack::class])
+    @Test fun z13ReadyDoesNotRearmSourceRefresh() = switchTrial("repeat403", 0)
     @Test fun explicitPlayAfterStalledOpenRetriesSameTrackOnce() = switchTrial("manualRetry", 0)
 
     private fun switchTrial(scenario: String, sample: Int) {
@@ -454,6 +455,26 @@ class MediaOpenIntegrationTest {
             }
             adapter.seekTo(0, 0)
             until("start") { current().isPlaying && 512 in pcm }
+            if (scenario == "repeat403") {
+                val refused = HttpDataSource.InvalidResponseCodeException(
+                    403, "Forbidden", null, emptyMap(), DataSpec.Builder().setUri("https://a.invalid/a").setKey("a").build(),
+                    byteArrayOf(),
+                )
+                val error = androidx.media3.common.PlaybackException(
+                    "synthetic", refused, androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                )
+                fun refuse() = (field("activePlayerListener").get(adapter) as Player.Listener).onPlayerError(error)
+                refuse()
+                until("renewed once") { opened.count { it == "a" } >= 2 && current().isPlaying }
+                assertEquals(1, field("retryCount").getInt(adapter))
+                refuse()
+                main.idle()
+                assertEquals("ERROR", field("internalState").get(adapter).toString())
+                assertEquals(listOf("a", "a"), opened.toList())
+                assertFalse(field("cachedIsLoading").getBoolean(adapter))
+                println("MEDIA_TEST repeat403 opens=$opened state=ERROR loading=false")
+                return
+            }
             if (warm) {
                 until("preload") { opened.contains("b") }
                 if (pending || shared) {
@@ -1061,15 +1082,17 @@ class MediaOpenIntegrationTest {
     @Test fun malformedContinuationIsNotAppended() = windows(0L, -1L, corrupt = true)
     @Test fun unsupportedRangesFallBackOnce() = windows(0L, -1L, unsupported = true)
 
-    private fun windows(offset: Long, length: Long, corrupt: Boolean = false, unsupported: Boolean = false) {
+    @Test fun z13EarlyEofIsARecoverableRangeRead() = windows(0L, -1L, short = true)
+
+    private fun windows(offset: Long, length: Long, corrupt: Boolean = false, unsupported: Boolean = false, short: Boolean = false) {
         val count = 2 * 1024 * 1024 + 65743
         val bytes = ByteArray(count).also { java.util.Random(643L).nextBytes(it) }
         val wanted = if (length < 0L) bytes.size - offset.toInt() else length.toInt()
         val requests = ConcurrentLinkedQueue<String>()
         val network = OkHttpClient.Builder().retryOnConnectionFailure(false)
             .readTimeout(3, TimeUnit.SECONDS).build()
-        val source = AudioWindows(OkHttpDataSource.Factory(network).createDataSource()) { true }
-        val totalCalls = if (corrupt || unsupported) 2 else ((wanted + AudioWindows.WINDOW - 1) / AudioWindows.WINDOW).toInt()
+        val source = AudioContinuation(AudioWindows(OkHttpDataSource.Factory(network).createDataSource()) { true })
+        val totalCalls = if (corrupt || unsupported || short) 2 else ((wanted + AudioWindows.WINDOW - 1) / AudioWindows.WINDOW).toInt()
         ServerSocket(0, 3, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5000
             val peer = thread(isDaemon = true) {
@@ -1092,6 +1115,10 @@ class MediaOpenIntegrationTest {
                             out.write(("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
                                 payload + "\r\n\r\n").toByteArray())
                             if (payload > 0) out.write(bytes)
+                        } else if (short && call == 1) {
+                            out.write(("HTTP/1.1 206 Partial Content\r\nConnection: close\r\n" +
+                                "Content-Range: bytes $start-" + (start + size - 1) + "/$count\r\n\r\n").toByteArray())
+                            out.write(bytes, start, size - 16)
                         } else {
                             check(!path.contains("&range=0-"))
                             val from = if (corrupt && call == 1) start - 1 else start
@@ -1117,7 +1144,13 @@ class MediaOpenIntegrationTest {
                         received.write(buf, 0, n)
                     }
                 }.exceptionOrNull()
-                if (corrupt) {
+                if (short) {
+                    assertEquals(2 * AudioWindows.WINDOW.toInt() - 16, received.size())
+                    assertTrue(error is HttpDataSource.HttpDataSourceException)
+                    assertTrue(AudioContinuation.recoverable(error as HttpDataSource.HttpDataSourceException))
+                    assertNotNull(source.takeFailure("test", received.size().toLong()))
+                    assertNull(source.takeFailure("test", received.size().toLong()))
+                } else if (corrupt) {
                     assertTrue(error is java.net.ProtocolException)
                     assertEquals(AudioWindows.WINDOW.toInt(), received.size())
                 } else {

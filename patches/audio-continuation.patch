@@ -195,7 +195,7 @@ diff --git a/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefa
 new file mode 100644
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/mediasourcefactory/AudioWindows.kt
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,228 @@
 +package com.maxrave.media3.service.mediasourcefactory
 +
 +import androidx.media3.common.util.UnstableApi
@@ -393,7 +393,16 @@ new file mode 100644
 +            if (!openNext(checkNotNull(original))) throw ProtocolException("Missing audio range")
 +        }
 +        val n = source.read(buffer, offset, minOf(length.toLong(), inWindow).toInt())
-+        if (n < 0) throw EOFException("Incomplete audio range")
++        if (n < 0) {
++            // A close-delimited 206 can end cleanly at the HTTP layer and still
++            // violate Content-Range. Keep the failed spec for the normal loader retry.
++            if (debug) android.util.Log.d("SimpPlayback", "t=${android.os.SystemClock.elapsedRealtime()} event=short_range missing=$inWindow")
++            throw HttpDataSource.HttpDataSourceException(
++                EOFException("Incomplete audio range"), checkNotNull(original),
++                androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
++                HttpDataSource.HttpDataSourceException.TYPE_READ,
++            )
++        }
 +        consumed += n
 +        remaining -= n
 +        inWindow -= n
