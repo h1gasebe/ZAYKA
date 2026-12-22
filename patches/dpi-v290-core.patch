@@ -1,5 +1,5 @@
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
-index 5687441..095cf46 100644
+index 5687441..029d339 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/di/Media3ServiceModule.kt
 @@ -87,7 +87,6 @@ import kotlinx.coroutines.launch
@@ -10,7 +10,88 @@ index 5687441..095cf46 100644
  import org.koin.android.ext.koin.androidApplication
  import org.koin.android.ext.koin.androidContext
  import org.koin.core.context.loadKoinModules
-@@ -586,12 +585,9 @@ private fun provideHttpDataSourceFactory(context: Context): DataSource.Factory =
+@@ -275,8 +274,6 @@ private fun provideResolvingDataSourceFactory(
+         // A live broadcast reached a progressive source that was built before it was known to be
+         // live; failing it is what gets the track rebuilt as HLS — see LiveStreamDetectedException.
+         if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
+-        Logger.d("Stream", mediaId)
+-        Logger.d("Stream", mediaId.startsWith(MERGING_DATA_TYPE.VIDEO).toString())
+         if (downloadCache.isFullyCached(mediaId, dataSpec.position)) {
+             // Only on the first chunk: the subrange below makes the resolver run once per
+             // chunk, and updateFormat is a fire-and-forget youTube.player() call with no
+@@ -292,7 +289,7 @@ private fun provideResolvingDataSourceFactory(
+                     )
+                 }
+             }
+-            Logger.d("Stream", "Downloaded $mediaId")
++            Logger.d("Stream", "Downloaded")
+             return@Factory dataSpec.subrange(dataSpec.uriPositionOffset, chunkLength)
+         }
+         if (playerCache.isFullyCached(mediaId, dataSpec.position)) {
+@@ -308,7 +305,7 @@ private fun provideResolvingDataSourceFactory(
+                     )
+                 }
+             }
+-            Logger.d("Stream", "Cached $mediaId")
++            Logger.d("Stream", "Cached")
+             // Every byte is on disk right now, so CacheDataSource can serve this chunk
+             // without ever reaching upstream, and the bare media id is safe as the URI.
+             //
+@@ -349,7 +346,6 @@ private fun provideResolvingDataSourceFactory(
+                             streamRepository.storedFormatFitsNetwork(dataStoreManager, id, isVideo = true)
+                         }
+                     if (videoUrl != null && it.expiredTime > now() && usable) {
+-                        Logger.d("Stream", videoUrl)
+                         Logger.d("Stream", "Video from format")
+                         val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
+                         Logger.d("Stream", "is 403 $is403Url")
+@@ -375,7 +371,6 @@ private fun provideResolvingDataSourceFactory(
+                             },
+                     ).lastOrNull()
+                     ?.let {
+-                        Logger.d("Stream", it)
+                         Logger.d("Stream", "Video")
+                         if (!partlyCached) recordCachedStreamItag(playerCache, mediaId, it)
+                         dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+@@ -395,7 +390,6 @@ private fun provideResolvingDataSourceFactory(
+                             streamRepository.storedFormatFitsNetwork(dataStoreManager, mediaId, isVideo = false)
+                         }
+                     if (audioUrl != null && it.expiredTime > now() && usable) {
+-                        Logger.d("Stream", audioUrl)
+                         Logger.d("Stream", "Audio from format")
+                         val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
+                         Logger.d("Stream", "is 403 $is403Url")
+@@ -416,7 +410,6 @@ private fun provideResolvingDataSourceFactory(
+                         keepItag = if (partlyCached) (cachedItag ?: stored?.itag)?.takeIf { it !in ITAG.VIDEO } else null,
+                     ).lastOrNull()
+                     ?.let {
+-                        Logger.d("Stream", it)
+                         Logger.d("Stream", "Audio")
+                         if (!partlyCached) recordCachedStreamItag(playerCache, mediaId, it)
+                         dataSpecReturn = dataSpec.withUri(it.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+@@ -428,8 +421,8 @@ private fun provideResolvingDataSourceFactory(
+         // not be read as a file, so this source fails and the track is rebuilt as HLS.
+         if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
+         if (!resolved) {
+-            Logger.e("Stream", "Failed to resolve stream URL for $mediaId")
+-            throw java.io.IOException("Failed to resolve stream URL for $mediaId")
++            Logger.e("Stream", "Failed to resolve stream URL")
++            throw java.io.IOException("Failed to resolve stream URL")
+         }
+         return@Factory dataSpecReturn
+     }
+@@ -572,8 +565,8 @@ private fun provideCacheDataSource(
+         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+ 
+ /**
+- * The network underneath every player source: OkHttp with the app's network settings, with header
+- * logging. The proxy comes from applyAppNetwork's selector, read per connection: a fixed `.proxy()`
++ * Debug diagnostics record only counters, stages, route type and status codes.
++ * The proxy comes from applyAppNetwork's selector, read per connection. A fixed proxy
+  * here would keep the proxy saved when the player was built, through any later change or switch-off.
+  */
+ @UnstableApi
+@@ -586,12 +579,9 @@ private fun provideHttpDataSourceFactory(context: Context): DataSource.Factory =
                  .applyAppNetwork()
                  .connectTimeout(30.seconds)
                  .readTimeout(30.seconds)
@@ -28,10 +109,10 @@ index 5687441..095cf46 100644
  
 diff --git a/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
 new file mode 100644
-index 0000000..fb4275a
+index 0000000..08db672
 --- /dev/null
 +++ b/media/media3/src/main/java/com/maxrave/media3/di/MediaCallTrace.kt
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,103 @@
 +package com.maxrave.media3.di
 +
 +import android.os.SystemClock
@@ -105,9 +186,14 @@ index 0000000..fb4275a
 +    }
 +    override fun requestHeadersEnd(call: Call, request: Request) {
 +        phase = "headers"
-+        mark(if (request.header("Range") == null) "sent" else "sent_range")
++        val range = request.header("Range")
++        val begin = range?.removePrefix("bytes=")?.substringBefore('-')?.toLongOrNull()
++        mark(if (begin != null && begin >= 0L) "sent_range_$begin" else "sent")
 +    }
-+    override fun responseHeadersEnd(call: Call, response: Response) = mark("http_${response.code}")
++    override fun responseHeadersEnd(call: Call, response: Response) {
++        mark("http_${response.code}")
++        response.header("Content-Length")?.toLongOrNull()?.takeIf { it >= 0L }?.let { mark("length_$it") }
++    }
 +
 +    override fun followUpDecision(call: Call, networkResponse: Response, nextRequest: Request?) {
 +        if (!networkResponse.isRedirect || nextRequest == null) return
